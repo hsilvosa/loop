@@ -26,6 +26,13 @@ class LoopedGPTConfig(PretrainedConfig):
         recall_bridge: str = "none",
         sandwich_norm: bool = False,
         zero_centered_norm: bool = False,
+        gated_attn: bool = False,
+        xsa: bool = False,
+        smear_gate: bool = False,
+        bigram_buckets: int = 0,
+        bigram_dim: int = 64,
+        copy_head: bool = False,
+        copy_dim: int = 128,
         max_position_embeddings: int = 1000,
         rope_theta: float = 10000.0,
         rms_norm_eps: float = 1e-6,
@@ -50,10 +57,19 @@ class LoopedGPTConfig(PretrainedConfig):
         self.recall_bridge = str(recall_bridge)
         self.sandwich_norm = bool(sandwich_norm)
         self.zero_centered_norm = bool(zero_centered_norm)
+        self.gated_attn = bool(gated_attn)
+        self.xsa = bool(xsa)
+        self.smear_gate = bool(smear_gate)
+        self.bigram_buckets = int(bigram_buckets)
+        self.bigram_dim = int(bigram_dim)
+        self.copy_head = bool(copy_head)
+        self.copy_dim = int(copy_dim)
         self.max_position_embeddings = int(max_position_embeddings)
         self.rope_theta = float(rope_theta)
         self.rms_norm_eps = float(rms_norm_eps)
-        self.num_hidden_layers = self.n_prelude + self.n_core * self.eval_loops + self.n_coda
+        self.num_hidden_layers = (
+            self.n_prelude + self.n_core * self.eval_loops + self.n_coda
+        )
         super().__init__(
             tie_word_embeddings=tie_word_embeddings,
             bos_token_id=bos_token_id,

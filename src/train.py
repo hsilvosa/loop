@@ -3,23 +3,12 @@
 
 Soporta:
   - Loop puro estilo Inkling y RRT LoRA opcional (100 % compatible con la v1)
-  - RecallBridge (input injection: `additive` | `gated_concat`) y Sandwich Core Norm
+  - RecallBridge (`additive` | `gated_concat`), Sandwich Core Norm, Gated Attention y XSA
+  - Entrada/salida desatadas (`--untied-embeddings`), SmearGate, BigramHash y CausalCopyHead
   - K variable por paso con coste exacto en FLOPs (`--variable-k`)
-  - Optimizadores `adamw` y `muon` + calendarios `cosine` y `wsd` (1-sqrt)
-  - Exportación automática a `Qwen3ForCausalLM` (desenrollado) o `LoopedGPTForCausalLM`
-    autocontenido (`trust_remote_code=True`) para `lm-eval`
-
-Ejemplos desde la raíz del repo:
-  # Control Loop puro moderno (exporta a Qwen3ForCausalLM):
-  python src/train.py --etapa minigolfo --salida resultados/minigolfo_loop_modern_puro
-
-  # Ablación A: RecallBridge + Sandwich Norm:
-  python src/train.py --etapa minigolfo --recall-bridge gated_concat --sandwich-norm \
-    --salida resultados/minigolfo_loop_recall_sandwich
-
-  # Ablación A+B: + K variable (k en 1..5, media 3, mismos FLOPs):
-  python src/train.py --etapa minigolfo --recall-bridge gated_concat --sandwich-norm \
-    --variable-k --salida resultados/minigolfo_loop_recall_sandwich_vark
+  - Optimizadores `adamw` y `muon` (con LRs por grupo y warmup de momento), calendarios
+    `cosine`, `wsd` (`1-sqrt`) y `wsd_linear`, y promedio móvil de pesos (`--ema`)
+  - Exportación automática a `Qwen3ForCausalLM` o `LoopedGPTForCausalLM` autocontenido
 """
 
 from __future__ import annotations
@@ -46,7 +35,7 @@ from transformers import PreTrainedTokenizerFast, Qwen3Config, Qwen3ForCausalLM
 from hf_export.configuration_looped import LoopedGPTConfig
 from hf_export.modeling_looped import LoopedGPTForCausalLM
 from model import LoopedTransformer, n_executed_params, n_params
-from optim import build_optimizer, lr_scale_at
+from optim import WeightEMA, build_optimizer, lr_scale_at, muon_momentum_at
 
 ROOT = Path(__file__).resolve().parent.parent
 DATASET = "rubenfb23/parametro-golfo-train"
@@ -127,12 +116,7 @@ def build_k_schedule(
     batch_size: int = BATCH,
     ctx: int = CTX,
 ) -> tuple[list[int], int]:
-    """Construye la secuencia determinista de profundidades `k` respetando FLOPs y datos.
-
-    Si `variable_k=True`, muestrea con distribución simétrica centrada en `net.num_loops`
-    dentro de `[k_min, k_max]` y corta exactamente en el último paso cuya suma acumulada
-    de FLOPs (`6 * n_executed_params(net, k) * batch_size * ctx`) y tokens no supere el límite.
-    """
+    """Construye la secuencia determinista de profundidades `k` respetando FLOPs y datos."""
     tokens_per_step = batch_size * ctx
 
     if not variable_k:
@@ -156,14 +140,11 @@ def build_k_schedule(
         f"Se requiere 1 <= k_min ({k_min}) <= loops ({net.num_loops}) <= k_max ({k_max})"
     )
     vals = np.arange(k_min, k_max + 1, dtype=np.int64)
-    # Distribución unimodal centrada en net.num_loops; ajustamos si es asimétrica para E[K]=loops
     dist_from_center = np.abs(vals - net.num_loops).astype(np.float64)
     raw_w = np.exp(-0.35 * dist_from_center)
     probs = raw_w / raw_w.sum()
 
-    # Ajuste exacto de media cuando [k_min, k_max] no es simétrico respecto a num_loops
     if abs(float(np.dot(vals, probs)) - float(net.num_loops)) > 1e-6 and len(vals) > 1:
-        # Búsqueda de tilting exponencial exp(lam * (k - target)) para E[K] == net.num_loops
         lo, hi = -10.0, 10.0
         for _ in range(60):
             mid = 0.5 * (lo + hi)
@@ -207,18 +188,67 @@ def _save_tokenizer(tok_path: Path, out: Path) -> None:
     ).save_pretrained(out)
 
 
-def save_qwen3_hf(net: LoopedTransformer, out: Path, tok_path: Path) -> None:
+def clean_state_dict(net: torch.nn.Module) -> dict[str, torch.Tensor]:
+    """Devuelve state_dict en CPU eliminando prefijos `._orig_mod.` de torch.compile por bloque."""
+    return {
+        k.replace("._orig_mod.", "."): v.detach().cpu()
+        for k, v in net.state_dict().items()
+    }
+
+
+def _net_with_override(
+    net: LoopedTransformer, state_dict_override: dict[str, torch.Tensor] | None
+) -> LoopedTransformer:
+    if state_dict_override is None:
+        return net
+    tmp = LoopedTransformer(
+        vocab=net.vocab,
+        width=net.width,
+        heads=net.heads,
+        kv_heads=net.kv_heads,
+        mlp=net.mlp,
+        n_prelude=net.n_prelude,
+        n_core=net.n_core,
+        n_coda=net.n_coda,
+        num_loops=net.num_loops,
+        lora_rank=net.lora_rank,
+        lora_alpha=net.lora_alpha,
+        per_loop_norm=net.per_loop_norm,
+        recall_bridge=net.recall_bridge_mode,
+        sandwich_norm=net.sandwich_norm,
+        zero_centered_norm=net.zero_centered_norm,
+        tied_embeddings=net.tied_embeddings,
+        gated_attn=net.gated_attn,
+        xsa=net.xsa,
+        smear_gate=net.smear_gate,
+        bigram_buckets=net.bigram_buckets,
+        bigram_dim=net.bigram_dim,
+        copy_head=net.copy_head_enabled,
+        copy_dim=net.copy_dim,
+        context=net.context,
+    )
+    tmp.load_state_dict(state_dict_override, strict=True)
+    return tmp
+
+
+def save_qwen3_hf(
+    net: LoopedTransformer,
+    out: Path,
+    tok_path: Path,
+    state_dict_override: dict[str, torch.Tensor] | None = None,
+) -> None:
     """Desenrolla LoopedTransformer (fusionando LoRAs si aplica) a Qwen3ForCausalLM."""
+    src = _net_with_override(net, state_dict_override)
     cfg = Qwen3Config(
-        vocab_size=net.vocab,
-        hidden_size=net.width,
-        intermediate_size=net.mlp,
-        num_hidden_layers=net.effective_layers,
-        num_attention_heads=net.heads,
-        num_key_value_heads=net.kv_heads,
-        head_dim=net.head_dim,
+        vocab_size=src.vocab,
+        hidden_size=src.width,
+        intermediate_size=src.mlp,
+        num_hidden_layers=src.effective_layers,
+        num_attention_heads=src.heads,
+        num_key_value_heads=src.kv_heads,
+        head_dim=src.head_dim,
         hidden_act="silu",
-        max_position_embeddings=net.context,
+        max_position_embeddings=src.context,
         rms_norm_eps=1e-6,
         tie_word_embeddings=True,
         rope_theta=10000.0,
@@ -228,10 +258,10 @@ def save_qwen3_hf(net: LoopedTransformer, out: Path, tok_path: Path) -> None:
         eos_token_id=1,
     )
     new: dict[str, torch.Tensor] = {
-        "model.embed_tokens.weight": net.emb.weight.detach().cpu(),
-        "model.norm.weight": net.ln.weight.detach().cpu(),
+        "model.embed_tokens.weight": src.emb.weight.detach().cpu(),
+        "model.norm.weight": src.ln.weight.detach().cpu(),
     }
-    for i, layer_sd in enumerate(net.unrolled_layer_tensors()):
+    for i, layer_sd in enumerate(src.unrolled_layer_tensors()):
         prefix = f"model.layers.{i}."
         for k, v in layer_sd.items():
             new[prefix + k] = v
@@ -244,19 +274,12 @@ def save_qwen3_hf(net: LoopedTransformer, out: Path, tok_path: Path) -> None:
     _save_tokenizer(tok_path, out)
 
 
-def clean_state_dict(net: torch.nn.Module) -> dict[str, torch.Tensor]:
-    """Devuelve state_dict en CPU eliminando prefijos `._orig_mod.` de torch.compile por bloque."""
-    return {
-        k.replace("._orig_mod.", "."): v.detach().cpu()
-        for k, v in net.state_dict().items()
-    }
-
-
 def save_looped_hf(
     net: LoopedTransformer,
     out: Path,
     tok_path: Path,
     eval_loops: int | None = None,
+    state_dict_override: dict[str, torch.Tensor] | None = None,
 ) -> None:
     """Exporta LoopedTransformer como paquete HF autocontenido (`trust_remote_code=True`)."""
     cfg = LoopedGPTConfig(
@@ -276,10 +299,17 @@ def save_looped_hf(
         recall_bridge=net.recall_bridge_mode,
         sandwich_norm=net.sandwich_norm,
         zero_centered_norm=net.zero_centered_norm,
+        gated_attn=net.gated_attn,
+        xsa=net.xsa,
+        smear_gate=net.smear_gate,
+        bigram_buckets=net.bigram_buckets,
+        bigram_dim=net.bigram_dim,
+        copy_head=net.copy_head_enabled,
+        copy_dim=net.copy_dim,
         max_position_embeddings=net.context,
         rope_theta=10000.0,
         rms_norm_eps=1e-6,
-        tie_word_embeddings=True,
+        tie_word_embeddings=net.tied_embeddings,
         bos_token_id=0,
         eos_token_id=1,
     )
@@ -290,10 +320,21 @@ def save_looped_hf(
     cfg.architectures = ["LoopedGPTForCausalLM"]
 
     hf = LoopedGPTForCausalLM(cfg)
-    hf_sd = {f"model.{k}": v for k, v in clean_state_dict(net).items()}
+    raw_sd = (
+        clean_state_dict(net) if state_dict_override is None else state_dict_override
+    )
+    hf_sd: dict[str, torch.Tensor] = {}
+    for k, v in raw_sd.items():
+        if k == "lm_head.weight" or k.startswith("copy_head."):
+            hf_sd[k] = v
+        else:
+            hf_sd[f"model.{k}"] = v
     missing, unexpected = hf.load_state_dict(hf_sd, strict=False)
-    hf.tie_weights()
-    assert not unexpected and set(missing) <= {"lm_head.weight"}, (missing, unexpected)
+    if net.tied_embeddings:
+        hf.tie_weights()
+        assert not unexpected and set(missing) <= {"lm_head.weight"}, (missing, unexpected)
+    else:
+        assert not unexpected and not missing, (missing, unexpected)
 
     out.mkdir(parents=True, exist_ok=True)
     hf.save_pretrained(out)
@@ -309,18 +350,19 @@ def save_hf(
     tok_path: Path,
     export_format: str = "auto",
     prefer_looped: bool = False,
+    state_dict_override: dict[str, torch.Tensor] | None = None,
 ) -> str:
     """Exporta a Qwen3ForCausalLM o LoopedGPTForCausalLM según arquitectura y preferencias."""
     if export_format == "qwen3":
-        save_qwen3_hf(net, out, tok_path)
+        save_qwen3_hf(net, out, tok_path, state_dict_override=state_dict_override)
         return "qwen3"
     if export_format == "looped_hf":
-        save_looped_hf(net, out, tok_path)
+        save_looped_hf(net, out, tok_path, state_dict_override=state_dict_override)
         return "looped_hf"
     if net.can_export_qwen3() and not prefer_looped:
-        save_qwen3_hf(net, out, tok_path)
+        save_qwen3_hf(net, out, tok_path, state_dict_override=state_dict_override)
         return "qwen3"
-    save_looped_hf(net, out, tok_path)
+    save_looped_hf(net, out, tok_path, state_dict_override=state_dict_override)
     return "looped_hf"
 
 
@@ -365,14 +407,9 @@ def main() -> None:
     ap.add_argument("--core", type=int, default=3)
     ap.add_argument("--coda", type=int, default=1)
     ap.add_argument("--loops", type=int, default=3)
-    ap.add_argument(
-        "--lora-rank",
-        type=int,
-        default=0,
-        help="0 = Loop puro, >0 = RRT LoRA por iteración",
-    )
+    ap.add_argument("--lora-rank", type=int, default=0)
     ap.add_argument("--lora-alpha", type=float, default=32.0)
-    # Extensiones Fase A: estabilidad recurrente
+    # Extensiones arquitectónicas
     ap.add_argument(
         "--recall-bridge",
         choices=("none", "additive", "gated_concat"),
@@ -380,25 +417,35 @@ def main() -> None:
     )
     ap.add_argument("--sandwich-norm", action="store_true")
     ap.add_argument("--zero-centered-norm", action="store_true")
-    # Extensiones Fase B: K variable y entrenamiento moderno
-    ap.add_argument(
-        "--variable-k",
-        action="store_true",
-        help="muestrea K por paso centrado en --loops con presupuesto exacto de FLOPs",
-    )
+    ap.add_argument("--untied-embeddings", action="store_true")
+    ap.add_argument("--gated-attn", action="store_true")
+    ap.add_argument("--xsa", action="store_true")
+    ap.add_argument("--smear-gate", action="store_true")
+    ap.add_argument("--bigram-buckets", type=int, default=0)
+    ap.add_argument("--bigram-dim", type=int, default=64)
+    ap.add_argument("--copy-head", action="store_true")
+    ap.add_argument("--copy-dim", type=int, default=128)
+    # Extensiones de entrenamiento
+    ap.add_argument("--variable-k", action="store_true")
     ap.add_argument("--k-min", type=int, default=1)
     ap.add_argument("--k-max", type=int, default=None)
-    ap.add_argument(
-        "--bptt-window",
-        type=int,
-        default=0,
-        help="0 = BPTT completo; >0 = truncar gradientes a las últimas W vueltas",
-    )
+    ap.add_argument("--bptt-window", type=int, default=0)
     ap.add_argument("--optimizer", choices=("adamw", "muon"), default="adamw")
-    ap.add_argument("--schedule", choices=("cosine", "wsd"), default="cosine")
+    ap.add_argument(
+        "--schedule", choices=("cosine", "wsd", "wsd_linear"), default="cosine"
+    )
     ap.add_argument("--lr", type=float, default=LR)
     ap.add_argument("--muon-lr", type=float, default=MUON_LR)
+    ap.add_argument("--emb-lr", type=float, default=None)
+    ap.add_argument("--head-lr", type=float, default=None)
+    ap.add_argument("--beta2", type=float, default=BETAS[1])
     ap.add_argument("--weight-decay", type=float, default=WEIGHT_DECAY)
+    ap.add_argument("--warmup-steps", type=int, default=0)
+    ap.add_argument("--cooldown-ratio", type=float, default=0.15)
+    ap.add_argument("--floor", type=float, default=FLOOR)
+    ap.add_argument("--muon-momentum-warmup", type=int, default=0)
+    ap.add_argument("--ema", action="store_true")
+    ap.add_argument("--ema-min-alpha", type=float, default=0.005)
     ap.add_argument(
         "--export-format",
         choices=("auto", "qwen3", "looped_hf"),
@@ -445,6 +492,14 @@ def main() -> None:
         recall_bridge=args.recall_bridge,
         sandwich_norm=args.sandwich_norm,
         zero_centered_norm=args.zero_centered_norm,
+        tied_embeddings=not args.untied_embeddings,
+        gated_attn=args.gated_attn,
+        xsa=args.xsa,
+        smear_gate=args.smear_gate,
+        bigram_buckets=args.bigram_buckets,
+        bigram_dim=args.bigram_dim,
+        copy_head=args.copy_head,
+        copy_dim=args.copy_dim,
         context=args.ctx,
     ).to(device)
 
@@ -497,6 +552,12 @@ def main() -> None:
         "recall_bridge": args.recall_bridge,
         "sandwich_norm": args.sandwich_norm,
         "zero_centered_norm": args.zero_centered_norm,
+        "tied_embeddings": not args.untied_embeddings,
+        "gated_attn": args.gated_attn,
+        "xsa": args.xsa,
+        "smear_gate": args.smear_gate,
+        "bigram_buckets": args.bigram_buckets,
+        "copy_head": args.copy_head,
         "variable_k": args.variable_k,
         "k_min": args.k_min if args.variable_k else args.loops,
         "k_max": k_max if args.variable_k else args.loops,
@@ -504,16 +565,22 @@ def main() -> None:
         "schedule": args.schedule,
         "lr": args.lr,
         "muon_lr": args.muon_lr,
+        "emb_lr": args.emb_lr,
+        "head_lr": args.head_lr,
+        "beta2": args.beta2,
+        "ema": args.ema,
         "batch": args.batch,
         "ctx": args.ctx,
     }
 
     if main_rank:
         print(
-            f"[LoopedTransformer] {args.prelude}+{args.core}x{args.loops}+{args.coda}={net.effective_layers}L | "
-            f"bridge={args.recall_bridge} sandwich={args.sandwich_norm} znorm={args.zero_centered_norm} | "
-            f"varK={args.variable_k} (E[K]={mean_k:.3f}) | opt={args.optimizer}/{args.schedule} | "
-            f"unique={unique_p:,} | exec_mean={mean_exec_p:,} | steps={total} "
+            f"[LoopedTransformer] {args.prelude}+{args.core}x{args.loops}+{args.coda}={net.effective_layers}L "
+            f"kv={args.kv_heads} | bridge={args.recall_bridge} sw={args.sandwich_norm} "
+            f"gated={args.gated_attn} xsa={args.xsa} untied={args.untied_embeddings} "
+            f"smear={args.smear_gate} bigram={args.bigram_buckets} copy={args.copy_head} | "
+            f"opt={args.optimizer}/{args.schedule} ema={args.ema} bs={args.batch} | "
+            f"unique={unique_p:,} | exec={mean_exec_p:,} | steps={total} "
             f"({total * args.batch * args.ctx:,} tok, {total_flops:.3e} FLOPs)",
             flush=True,
         )
@@ -523,10 +590,13 @@ def main() -> None:
         optimizer_name=args.optimizer,
         lr=args.lr,
         muon_lr=args.muon_lr,
+        emb_lr=args.emb_lr,
+        head_lr=args.head_lr,
         weight_decay=args.weight_decay,
-        betas=BETAS,
+        betas=(BETAS[0], args.beta2),
         fused=use_cuda,
     )
+    ema = WeightEMA(net, min_alpha=args.ema_min_alpha) if args.ema else None
 
     out = args.salida
     if main_rank:
@@ -545,11 +615,14 @@ def main() -> None:
         clean_sd = {k.replace("._orig_mod.", "."): v for k, v in state["model"].items()}
         net.load_state_dict(clean_sd)
         opt.load_state_dict(state["opt"])
+        if ema is not None and "ema" in state:
+            ema.load_state_dict(state["ema"])
         start, elapsed = state["step"], state["elapsed"]
 
     if use_cuda and not args.no_compile:
-        if args.variable_k:
+        if args.variable_k or args.copy_head:
             compile_model_blocks(net)
+            net_compiled = net
         else:
             net_compiled = torch.compile(net)
     else:
@@ -562,9 +635,10 @@ def main() -> None:
         if world > 1
         else None
     )
-    forward = ddp or (net if args.variable_k or args.no_compile or not use_cuda else net_compiled)
+    forward = ddp or net_compiled
 
     cuts = {max(1, round(total * f)): round(f * 100) for f in CHECKPOINTS}
+    log_every = 100 if total >= 8000 else 25
     t0 = mark = time.time()
     window, steps_in_window = torch.zeros((), device=device), 0
     export_used = args.export_format
@@ -579,9 +653,19 @@ def main() -> None:
                 rows[step * args.batch : (step + 1) * args.batch].astype(np.int64)
             )
             scale = lr_scale_at(
-                step, total, schedule=args.schedule, warmup_ratio=WARMUP, floor=FLOOR
+                step,
+                total,
+                schedule=args.schedule,
+                warmup_ratio=WARMUP,
+                warmup_steps=args.warmup_steps if args.warmup_steps > 0 else None,
+                floor=args.floor,
+                cooldown_ratio=args.cooldown_ratio,
             )
             opt.set_lr_scale(scale)
+            if args.optimizer == "muon" and args.muon_momentum_warmup > 0:
+                opt.set_muon_momentum(
+                    muon_momentum_at(step, warmup_steps=args.muon_momentum_warmup)
+                )
             opt.zero_grad(set_to_none=True)
             chunks = batch[local::world].split(args.microbatch)
             for i, chunk in enumerate(chunks):
@@ -615,7 +699,10 @@ def main() -> None:
             opt.step()
 
             done, steps_in_window = step + 1, steps_in_window + 1
-            if done % 25 == 0 or done == total:
+            if ema is not None:
+                ema.update(net, done)
+
+            if done % log_every == 0 or done == total:
                 mean = window.clone()
                 if world > 1:
                     dist.all_reduce(mean)
@@ -645,24 +732,26 @@ def main() -> None:
                     time.time(),
                 )
             if done in cuts and main_rank:
+                export_sd = ema.export_state_dict(net) if ema is not None else None
                 export_used = save_hf(
                     net,
                     out / f"ck_{cuts[done]:03d}",
                     tok_path,
                     export_format=args.export_format,
                     prefer_looped=args.variable_k,
+                    state_dict_override=export_sd,
                 )
-                torch.save(
-                    {
-                        "model": clean_state_dict(net),
-                        "opt": opt.state_dict(),
-                        "step": done,
-                        "total": total,
-                        "elapsed": elapsed + time.time() - t0,
-                        "config": run_config,
-                    },
-                    resume,
-                )
+                ckpt_payload = {
+                    "model": clean_state_dict(net),
+                    "opt": opt.state_dict(),
+                    "step": done,
+                    "total": total,
+                    "elapsed": elapsed + time.time() - t0,
+                    "config": run_config,
+                }
+                if ema is not None:
+                    ckpt_payload["ema"] = ema.state_dict()
+                torch.save(ckpt_payload, resume)
                 print("checkpoint", done * args.batch * args.ctx, flush=True)
 
     if main_rank:
@@ -670,12 +759,18 @@ def main() -> None:
         tokens = total * args.batch * args.ctx
         arch_tag = (
             f"loop_{args.prelude}+{args.core}x{args.loops}+{args.coda}"
-            f"_r{args.lora_rank}"
+            f"_kv{args.kv_heads}_r{args.lora_rank}"
             + (f"_rb-{args.recall_bridge}" if args.recall_bridge != "none" else "")
             + ("_sw" if args.sandwich_norm else "")
-            + ("_zn" if args.zero_centered_norm else "")
+            + ("_ga" if args.gated_attn else "")
+            + ("_xsa" if args.xsa else "")
+            + ("_untied" if args.untied_embeddings else "")
+            + ("_smear" if args.smear_gate else "")
+            + (f"_bg{args.bigram_buckets}" if args.bigram_buckets > 0 else "")
+            + ("_copy" if args.copy_head else "")
             + (f"_vark{args.k_min}-{k_max}" if args.variable_k else "")
             + (f"_{args.optimizer}-{args.schedule}" if args.optimizer != "adamw" or args.schedule != "cosine" else "")
+            + ("_ema" if args.ema else "")
         )
         summary = {
             "etapa": args.etapa,
@@ -683,15 +778,22 @@ def main() -> None:
             "semilla": args.seed,
             "arquitectura": arch_tag,
             "capas_efectivas": net.effective_layers,
+            "kv_heads": args.kv_heads,
             "recall_bridge": args.recall_bridge,
             "sandwich_norm": args.sandwich_norm,
-            "zero_centered_norm": args.zero_centered_norm,
+            "gated_attn": args.gated_attn,
+            "xsa": args.xsa,
+            "tied_embeddings": not args.untied_embeddings,
+            "smear_gate": args.smear_gate,
+            "bigram_buckets": args.bigram_buckets,
+            "copy_head": args.copy_head,
             "variable_k": args.variable_k,
-            "k_min": args.k_min if args.variable_k else args.loops,
-            "k_max": k_max if args.variable_k else args.loops,
             "k_medio": round(mean_k, 4),
             "optimizer": args.optimizer,
             "schedule": args.schedule,
+            "ema": args.ema,
+            "batch": args.batch,
+            "steps": total,
             "export_format": export_used,
             "parametros_totales": unique_p,
             "parametros_ejecutados": exec_p_nom,

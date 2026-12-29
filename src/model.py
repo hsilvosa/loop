@@ -1,21 +1,12 @@
-"""Looped Transformer estilo Inkling (prelude -> core x K -> coda) con RRT LoRA,
-RecallBridge (input injection), Sandwich Core Norm y soporte para K variable.
-
-Arquitectura por bloque (estilo Qwen3 / Llama moderno):
-  - Pre-RMSNorm (eps=1e-6; opcionalmente Zero-Centered RMSNorm estilo Qwen3.5)
-  - Atención causal con QK-Norm (RMSNorm por cabeza antes de RoPE) y RoPE (theta=10000)
-  - FFN SwiGLU sin bias (mlp=2048 equivale en parámetros/FLOPs a GELU mlp=3072)
-  - Embeddings compartidos (tied)
-
-Modos soportados (100 % retrocompatibles con la configuración base por defecto):
-  - Loop puro (`lora_rank=0`, `recall_bridge="none"`, `sandwich_norm=False`):
-    desenrollado exacto a `Qwen3ForCausalLM` para `lm-eval`.
-  - Relaxed Recursive Transformer (`lora_rank>0`): LoRA + RMSNorms propios por iteración k.
-  - RecallBridge (`recall_bridge="additive"` | `"gated_concat"`): inyección del estado
-    anclado del prelude `e` antes de cada iteración `k >= 1` (Huginn / Deep-Thinking).
-  - Sandwich Core Norm (`sandwich_norm=True`): añade post-RMSNorm tras atención y FFN en
-    el núcleo recurrente para estabilizar la norma al variar o extrapolar K.
-  - K variable y extrapolación en test-time (`num_loops_override` / `forward_all_steps`).
+"""Looped Transformer estilo Inkling (prelude -> core x K -> coda) con extensiones SOTA 2026:
+  - Loop puro y RRT LoRA opcional (100 % retrocompatible con la v1 y Qwen3ForCausalLM)
+  - RecallBridge (input injection) y Sandwich Core Norm
+  - Atención con puertas (`gated_attn`, arXiv:2505.06708) y XSA (`xsa`, Exclusive Self-Attention)
+  - Entrada/salida desatadas (`tied_embeddings=False`)
+  - SmearGate (mezcla causal por canal con el token anterior, reinicio en <eos>)
+  - BigramHash (memoria léxica causal de pares por hash, reinicio en <eos>)
+  - CausalCopyHead (cabeza Pointer-Generator causal intra-documento)
+  - K variable y extrapolación en test-time (`num_loops` / `forward_all_steps`)
 """
 
 from __future__ import annotations
@@ -28,6 +19,7 @@ import torch.nn.functional as F
 from torch import nn
 
 RecallBridgeMode = Literal["none", "additive", "gated_concat"]
+EOS_TOKEN_ID = 1
 
 
 class RMSNorm(nn.Module):
@@ -62,8 +54,132 @@ def rotate(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tenso
     return x * cos + torch.cat([-b, a], -1) * sin
 
 
+def apply_xsa(attn_out: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    """Exclusive Self-Attention: resta la proyección paralela al vector V propio por cabeza."""
+    v_hat = F.normalize(v.float(), dim=-1, eps=1e-6).to(attn_out.dtype)
+    proj = (attn_out * v_hat).sum(dim=-1, keepdim=True) * v_hat
+    return attn_out - proj
+
+
+class BigramHashInput(nn.Module):
+    """Tabla hash causal de bigramas `(token_{t-1}, token_t)` con reinicio en `<eos>`."""
+
+    def __init__(
+        self,
+        width: int,
+        buckets: int = 65536,
+        bigram_dim: int = 64,
+        eos_token_id: int = EOS_TOKEN_ID,
+    ) -> None:
+        super().__init__()
+        assert buckets > 0 and (buckets & (buckets - 1)) == 0, (
+            "bigram_buckets debe ser potencia de 2"
+        )
+        self.buckets = buckets
+        self.bigram_dim = bigram_dim
+        self.eos_token_id = eos_token_id
+        self.table = nn.Embedding(buckets, bigram_dim)
+        self.proj = nn.Linear(bigram_dim, width, bias=False)
+        self.gate = nn.Parameter(torch.full((width,), -1.0))
+        self.reset_parameters()
+
+    def reset_parameters(self) -> None:
+        nn.init.normal_(self.table.weight, 0.0, 0.02)
+        nn.init.normal_(self.proj.weight, 0.0, 0.01)
+        with torch.no_grad():
+            self.gate.fill_(-1.0)
+
+    def forward(self, idx: torch.Tensor) -> torch.Tensor:
+        prev = F.pad(idx[:, :-1], (1, 0), value=self.eos_token_id)
+        valid = (prev != self.eos_token_id) & (idx != self.eos_token_id)
+        valid[:, 0] = False
+        h = (
+            (prev.to(torch.int64) * 1_000_003)
+            ^ (idx.to(torch.int64) * 9_176 + 1_315_423_911)
+        ) & (self.buckets - 1)
+        b_emb = self.table(h)
+        out = self.proj(b_emb) * torch.sigmoid(self.gate).to(b_emb.dtype)
+        return out * valid.unsqueeze(-1).to(out.dtype)
+
+
+class CausalCopyHead(nn.Module):
+    """Cabeza Pointer-Generator causal intra-documento: mezcla vocabulario + copia local.
+
+    Devuelve log-probabilidades exactas `log((1 - g) * p_vocab + g * p_copy)` en FP32,
+    totalmente compatibles con `F.cross_entropy` y `lm-eval` (`log_softmax(log_p) == log_p`).
+    """
+
+    def __init__(
+        self,
+        width: int,
+        copy_dim: int = 128,
+        eos_token_id: int = EOS_TOKEN_ID,
+        eps: float = 1e-6,
+    ) -> None:
+        super().__init__()
+        self.copy_dim = copy_dim
+        self.eos_token_id = eos_token_id
+        self.q_proj = nn.Linear(width, copy_dim, bias=False)
+        self.k_proj = nn.Linear(width, copy_dim, bias=False)
+        self.q_norm = RMSNorm(copy_dim, eps=eps)
+        self.k_norm = RMSNorm(copy_dim, eps=eps)
+        self.gate_proj = nn.Linear(width, 1, bias=True)
+        self.scale = nn.Parameter(torch.tensor(1.5))
+        self.reset_parameters()
+
+    def reset_parameters(self) -> None:
+        nn.init.normal_(self.q_proj.weight, 0.0, 0.02)
+        nn.init.normal_(self.k_proj.weight, 0.0, 0.02)
+        nn.init.zeros_(self.gate_proj.weight)
+        nn.init.constant_(self.gate_proj.bias, -2.0)
+        with torch.no_grad():
+            self.scale.fill_(1.5)
+
+    def forward(
+        self,
+        h_final: torch.Tensor,
+        logits_vocab: torch.Tensor,
+        idx: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        bsz, seq_len, _ = h_final.shape
+        device = h_final.device
+
+        q = self.q_norm(self.q_proj(h_final)).float()
+        k = self.k_norm(self.k_proj(h_final)).float()
+        scores = torch.matmul(q, k.transpose(-1, -2)) * (
+            self.scale.float() / math.sqrt(self.copy_dim)
+        )
+
+        # Máscara estrictamente causal e intra-documento (se corta en <eos>)
+        is_eos = idx == self.eos_token_id
+        doc_id = torch.cumsum(
+            F.pad(is_eos[:, :-1].to(torch.long), (1, 0), value=0), dim=1
+        )
+        pos = torch.arange(seq_len, device=device)
+        causal = pos.unsqueeze(0) <= pos.unsqueeze(1)  # [T, T]: j <= i
+        same_doc = doc_id.unsqueeze(2) == doc_id.unsqueeze(1)  # [B, T, T]
+        not_eos_src = (~is_eos).unsqueeze(1)  # [B, 1, T]
+        valid = causal.unsqueeze(0) & same_doc & not_eos_src
+        if attention_mask is not None:
+            valid = valid & attention_mask[:, :seq_len].bool().unsqueeze(1)
+
+        has_valid = valid.any(dim=-1, keepdim=True)  # [B, T, 1]
+        masked_scores = scores.masked_fill(~valid, -1e9)
+        attn_w = F.softmax(masked_scores, dim=-1) * valid.float()
+
+        p_vocab = F.softmax(logits_vocab.float(), dim=-1)
+        p_copy = torch.zeros_like(p_vocab)
+        src_ids = idx.unsqueeze(1).expand(bsz, seq_len, seq_len)
+        p_copy.scatter_add_(dim=-1, index=src_ids, src=attn_w)
+
+        gate = torch.sigmoid(self.gate_proj(h_final).float()) * has_valid.float()
+        p_final = (1.0 - gate) * p_vocab + gate * p_copy
+        return torch.log(p_final.clamp_min(1e-30))
+
+
 class ModernBlock(nn.Module):
-    """Bloque Transformer moderno sin bias (RMSNorm + QK-Norm + RoPE + SwiGLU)."""
+    """Bloque Transformer moderno sin bias (RMSNorm + QK-Norm + RoPE + SwiGLU + Gated/XSA)."""
 
     def __init__(
         self,
@@ -72,12 +188,16 @@ class ModernBlock(nn.Module):
         kv_heads: int,
         mlp: int,
         zero_centered_norm: bool = False,
+        gated_attn: bool = False,
+        xsa: bool = False,
     ) -> None:
         super().__init__()
         assert width % heads == 0 and heads % kv_heads == 0
         self.heads = heads
         self.kv_heads = kv_heads
         self.head_dim = width // heads
+        self.gated_attn = gated_attn
+        self.xsa = xsa
 
         self.ln1 = RMSNorm(width, zero_centered=zero_centered_norm)
         self.ln2 = RMSNorm(width, zero_centered=zero_centered_norm)
@@ -85,6 +205,9 @@ class ModernBlock(nn.Module):
         self.k_proj = nn.Linear(width, kv_heads * self.head_dim, bias=False)
         self.v_proj = nn.Linear(width, kv_heads * self.head_dim, bias=False)
         self.o_proj = nn.Linear(heads * self.head_dim, width, bias=False)
+        self.gate_attn = (
+            nn.Linear(width, heads * self.head_dim, bias=False) if gated_attn else None
+        )
         self.q_norm = RMSNorm(self.head_dim, zero_centered=zero_centered_norm)
         self.k_norm = RMSNorm(self.head_dim, zero_centered=zero_centered_norm)
 
@@ -112,7 +235,12 @@ class ModernBlock(nn.Module):
             v = v.repeat_interleave(rep, dim=1)
 
         a = F.scaled_dot_product_attention(q, k, v, is_causal=True)
-        x = x + self.o_proj(a.transpose(1, 2).reshape(b, t, c))
+        if self.xsa:
+            a = apply_xsa(a, v)
+        a_flat = a.transpose(1, 2).reshape(b, t, c)
+        if self.gate_attn is not None:
+            a_flat = a_flat * torch.sigmoid(self.gate_attn(h))
+        x = x + self.o_proj(a_flat)
         h2 = self.ln2(x)
         return x + self.down_proj(F.silu(self.gate_proj(h2)) * self.up_proj(h2))
 
@@ -177,14 +305,7 @@ class LoopLoRALinear(nn.Module):
 
 
 class RecallBridge(nn.Module):
-    """Puente de reinyección del estado del prelude `e` antes de cada iteración k >= 1.
-
-    Modos:
-      - `none`: identidad (sin parámetros ni FLOPs extra).
-      - `additive`: `a * norm(h) + (1 - a) * norm(e)` con `a = sigmoid(alpha)`.
-      - `gated_concat`: `out_norm(proj([norm(h) || norm(e)]))`, inicializado alrededor
-        de `0.5 * norm(h) + 0.5 * norm(e)` para acotar la norma incluso al extrapolar K.
-    """
+    """Puente de reinyección del estado del prelude `e` antes de cada iteración k >= 1."""
 
     def __init__(
         self,
@@ -230,7 +351,7 @@ class RecallBridge(nn.Module):
 
 
 class RecursiveBlock(nn.Module):
-    """Bloque core compartido en profundidad con LoRA, RMSNorms y Sandwich Norm opcionales."""
+    """Bloque core compartido en profundidad con LoRA, Sandwich Norm, Gated Attention y XSA."""
 
     def __init__(
         self,
@@ -244,6 +365,8 @@ class RecursiveBlock(nn.Module):
         per_loop_norm: bool = False,
         sandwich_norm: bool = False,
         zero_centered_norm: bool = False,
+        gated_attn: bool = False,
+        xsa: bool = False,
     ) -> None:
         super().__init__()
         assert width % heads == 0 and heads % kv_heads == 0
@@ -253,6 +376,8 @@ class RecursiveBlock(nn.Module):
         self.num_loops = num_loops
         self.per_loop_norm = per_loop_norm
         self.sandwich_norm = sandwich_norm
+        self.gated_attn = gated_attn
+        self.xsa = xsa
 
         if per_loop_norm:
             self.ln1 = nn.ModuleList(
@@ -307,6 +432,13 @@ class RecursiveBlock(nn.Module):
         self.o_proj = LoopLoRALinear(
             heads * self.head_dim, width, num_loops, lora_rank, lora_alpha
         )
+        self.gate_attn = (
+            LoopLoRALinear(
+                width, heads * self.head_dim, num_loops, lora_rank, lora_alpha
+            )
+            if gated_attn
+            else None
+        )
 
         self.gate_proj = LoopLoRALinear(width, mlp, num_loops, lora_rank, lora_alpha)
         self.up_proj = LoopLoRALinear(width, mlp, num_loops, lora_rank, lora_alpha)
@@ -359,7 +491,12 @@ class RecursiveBlock(nn.Module):
             v = v.repeat_interleave(rep, dim=1)
 
         a = F.scaled_dot_product_attention(q, k, v, is_causal=True)
-        attn_out = self.o_proj(a.transpose(1, 2).reshape(b, t, c), loop_idx)
+        if self.xsa:
+            a = apply_xsa(a, v)
+        a_flat = a.transpose(1, 2).reshape(b, t, c)
+        if self.gate_attn is not None:
+            a_flat = a_flat * torch.sigmoid(self.gate_attn(h, loop_idx))
+        attn_out = self.o_proj(a_flat, loop_idx)
         if post_ln1 is not None:
             attn_out = post_ln1(attn_out)
         x = x + attn_out
@@ -374,9 +511,9 @@ class RecursiveBlock(nn.Module):
 
     def export_layer_tensors(self, loop_idx: int) -> dict[str, torch.Tensor]:
         ln1, ln2, q_norm, k_norm, post_ln1, post_ln2 = self._norms(loop_idx)
-        if post_ln1 is not None or post_ln2 is not None:
+        if post_ln1 is not None or post_ln2 is not None or self.gated_attn or self.xsa:
             raise ValueError(
-                "Sandwich norm no es exportable a Qwen3ForCausalLM; usa export_looped_hf."
+                "Esta variante no es exportable a Qwen3ForCausalLM; usa export_looped_hf."
             )
         return {
             "input_layernorm.weight": ln1.weight.detach().cpu(),
@@ -445,6 +582,14 @@ class LoopedTransformer(nn.Module):
         recall_bridge: RecallBridgeMode = "none",
         sandwich_norm: bool = False,
         zero_centered_norm: bool = False,
+        tied_embeddings: bool = True,
+        gated_attn: bool = False,
+        xsa: bool = False,
+        smear_gate: bool = False,
+        bigram_buckets: int = 0,
+        bigram_dim: int = 64,
+        copy_head: bool = False,
+        copy_dim: int = 128,
         context: int = 1000,
     ) -> None:
         super().__init__()
@@ -464,13 +609,35 @@ class LoopedTransformer(nn.Module):
         self.recall_bridge_mode: RecallBridgeMode = recall_bridge
         self.sandwich_norm = sandwich_norm
         self.zero_centered_norm = zero_centered_norm
+        self.tied_embeddings = tied_embeddings
+        self.gated_attn = gated_attn
+        self.xsa = xsa
+        self.smear_gate = smear_gate
+        self.bigram_buckets = bigram_buckets
+        self.bigram_dim = bigram_dim
+        self.copy_head_enabled = copy_head
+        self.copy_dim = copy_dim
         self.context = context
         self.effective_layers = n_prelude + n_core * num_loops + n_coda
 
         self.emb = nn.Embedding(vocab, width)
+        self.smear_weight = (
+            nn.Parameter(torch.full((width,), -2.0)) if smear_gate else None
+        )
+        self.bigram_hash = (
+            BigramHashInput(width, buckets=bigram_buckets, bigram_dim=bigram_dim)
+            if bigram_buckets > 0
+            else None
+        )
         self.prelude = nn.ModuleList(
             ModernBlock(
-                width, heads, kv_heads, mlp, zero_centered_norm=zero_centered_norm
+                width,
+                heads,
+                kv_heads,
+                mlp,
+                zero_centered_norm=zero_centered_norm,
+                gated_attn=gated_attn,
+                xsa=xsa,
             )
             for _ in range(n_prelude)
         )
@@ -489,16 +656,30 @@ class LoopedTransformer(nn.Module):
                 per_loop_norm=self.per_loop_norm,
                 sandwich_norm=sandwich_norm,
                 zero_centered_norm=zero_centered_norm,
+                gated_attn=gated_attn,
+                xsa=xsa,
             )
             for _ in range(n_core)
         )
         self.coda = nn.ModuleList(
             ModernBlock(
-                width, heads, kv_heads, mlp, zero_centered_norm=zero_centered_norm
+                width,
+                heads,
+                kv_heads,
+                mlp,
+                zero_centered_norm=zero_centered_norm,
+                gated_attn=gated_attn,
+                xsa=xsa,
             )
             for _ in range(n_coda)
         )
         self.ln = RMSNorm(width, zero_centered=zero_centered_norm)
+        self.lm_head = (
+            None if tied_embeddings else nn.Linear(width, vocab, bias=False)
+        )
+        self.copy_head = (
+            CausalCopyHead(width, copy_dim=copy_dim) if copy_head else None
+        )
 
         cos, sin = rope_cache(context, self.head_dim, "cpu")
         self.register_buffer("cos", cos, persistent=False)
@@ -526,16 +707,42 @@ class LoopedTransformer(nn.Module):
                 for k in range(m.num_loops):
                     nn.init.kaiming_uniform_(m.lora_a[k], a=math.sqrt(5))
                 nn.init.zeros_(m.lora_b)
-        # Restaurar la inicialización balanceada identidad del RecallBridge tras el barrido general
         self.recall_bridge.reset_parameters()
+        if self.bigram_hash is not None:
+            self.bigram_hash.reset_parameters()
+        if self.copy_head is not None:
+            self.copy_head.reset_parameters()
+        if self.smear_weight is not None:
+            with torch.no_grad():
+                self.smear_weight.fill_(-2.0)
+
+    def _embed_input(self, idx: torch.Tensor) -> torch.Tensor:
+        x = self.emb(idx)
+        if self.smear_weight is not None:
+            x_prev = F.pad(x[:, :-1, :], (0, 0, 1, 0), value=0.0)
+            prev_tok = F.pad(idx[:, :-1], (1, 0), value=EOS_TOKEN_ID)
+            keep = (prev_tok != EOS_TOKEN_ID).unsqueeze(-1).to(x.dtype)
+            x = x + torch.sigmoid(self.smear_weight).to(x.dtype) * x_prev * keep
+        if self.bigram_hash is not None:
+            x = x + self.bigram_hash(idx).to(x.dtype)
+        return x
 
     def _run_coda_head(
-        self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+        self,
+        x: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        idx: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         for block in self.coda:
             x = block(x, cos, sin)
         h_final = self.ln(x)
-        logits = F.linear(h_final, self.emb.weight)
+        if self.lm_head is not None:
+            logits = self.lm_head(h_final)
+        else:
+            logits = F.linear(h_final, self.emb.weight)
+        if self.copy_head is not None:
+            logits = self.copy_head(h_final, logits, idx)
         return h_final, logits
 
     def forward(
@@ -548,7 +755,7 @@ class LoopedTransformer(nn.Module):
         cos, sin = self.cos[:t], self.sin[:t]
         k_total = self.num_loops if num_loops is None else int(num_loops)
 
-        x = self.emb(idx)
+        x = self._embed_input(idx)
         for block in self.prelude:
             x = block(x, cos, sin)
         e = x
@@ -566,7 +773,7 @@ class LoopedTransformer(nn.Module):
             for block in self.core:
                 x = block(x, cos, sin, k)
 
-        _, logits = self._run_coda_head(x, cos, sin)
+        _, logits = self._run_coda_head(x, cos, sin, idx)
         return logits
 
     def forward_all_steps(
@@ -577,7 +784,7 @@ class LoopedTransformer(nn.Module):
         cos, sin = self.cos[:t], self.sin[:t]
         k_total = self.num_loops if max_loops is None else int(max_loops)
 
-        x = self.emb(idx)
+        x = self._embed_input(idx)
         for block in self.prelude:
             x = block(x, cos, sin)
         e = x
@@ -589,7 +796,7 @@ class LoopedTransformer(nn.Module):
                 x = self.recall_bridge(x, e)
             for block in self.core:
                 x = block(x, cos, sin, k)
-            h_final, logits = self._run_coda_head(x, cos, sin)
+            h_final, logits = self._run_coda_head(x, cos, sin, idx)
             states.append(h_final)
             logits_list.append(logits)
 
@@ -600,12 +807,18 @@ class LoopedTransformer(nn.Module):
             self.recall_bridge_mode == "none"
             and not self.sandwich_norm
             and not self.zero_centered_norm
+            and self.tied_embeddings
+            and not self.gated_attn
+            and not self.xsa
+            and not self.smear_gate
+            and self.bigram_buckets == 0
+            and not self.copy_head_enabled
         )
 
     def unrolled_layer_tensors(self) -> list[dict[str, torch.Tensor]]:
         if not self.can_export_qwen3():
             raise ValueError(
-                "Esta variante requiere export_looped_hf (usa RecallBridge, Sandwich Norm o Zero-Centered RMSNorm)."
+                "Esta variante requiere export_looped_hf (usa módulos fuera de Qwen3 estándar)."
             )
         layers: list[dict[str, torch.Tensor]] = []
         for block in self.prelude:
@@ -620,17 +833,36 @@ class LoopedTransformer(nn.Module):
 
 
 def n_params(model: nn.Module) -> int:
-    """Parámetros únicos almacenados en memoria/disco."""
+    """Parámetros únicos totales almacenados en memoria/disco (incluye tablas de consulta)."""
     return sum(p.numel() for p in model.parameters())
 
 
 def n_executed_params(
     model: LoopedTransformer, num_loops: int | None = None
 ) -> int:
-    """Parámetros ejecutados por token para `num_loops` pasadas del core (incluye RecallBridge y LoRA)."""
+    """Parámetros matriciales ejecutados por token para `num_loops` pasadas del core.
+
+    Nota: cuando `tied_embeddings=False`, la tabla de entrada `emb` es lookup (0 FLOPs) y
+    la proyección de salida `lm_head` cuenta una sola vez (igual que cuando están atados).
+    Igualmente, en `bigram_hash` la tabla es lookup y solo cuentan `proj` + `gate`.
+    """
     k_exec = model.num_loops if num_loops is None else int(num_loops)
-    emb_and_ln = model.emb.weight.numel() + sum(
-        p.numel() for p in model.ln.parameters()
+    out_head_p = (
+        model.lm_head.weight.numel()
+        if model.lm_head is not None
+        else model.emb.weight.numel()
+    )
+    ln_p = sum(p.numel() for p in model.ln.parameters())
+    smear_p = model.smear_weight.numel() if model.smear_weight is not None else 0
+    bigram_matmul_p = (
+        model.bigram_hash.proj.weight.numel() + model.bigram_hash.gate.numel()
+        if model.bigram_hash is not None
+        else 0
+    )
+    copy_p = (
+        sum(p.numel() for p in model.copy_head.parameters())
+        if model.copy_head is not None
+        else 0
     )
     prelude_p = sum(p.numel() for p in model.prelude.parameters())
     coda_p = sum(p.numel() for p in model.coda.parameters())
@@ -641,7 +873,7 @@ def n_executed_params(
         for norm in block._norms(0):
             if norm is not None:
                 core_per_pass += sum(p.numel() for p in norm.parameters())
-        for lin in (
+        linears = [
             block.q_proj,
             block.k_proj,
             block.v_proj,
@@ -649,14 +881,21 @@ def n_executed_params(
             block.gate_proj,
             block.up_proj,
             block.down_proj,
-        ):
+        ]
+        if block.gate_attn is not None:
+            linears.append(block.gate_attn)
+        for lin in linears:
             core_per_pass += sum(p.numel() for p in lin.base.parameters())
             if lin.lora_rank > 0:
                 core_per_pass += lin.lora_a[0].numel() + lin.lora_b[0].numel()
 
     bridge_calls = max(0, k_exec - 1)
     return (
-        emb_and_ln
+        out_head_p
+        + ln_p
+        + smear_p
+        + bigram_matmul_p
+        + copy_p
         + prelude_p
         + k_exec * core_per_pass
         + bridge_calls * bridge_p

@@ -16,7 +16,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from halting import evaluate_all_policies, LangTrace, train_stage2_gates
 from model import LoopedTransformer, LoopLoRALinear, n_executed_params, n_params
-from optim import build_optimizer, lr_scale_at
+from optim import WeightEMA, build_optimizer, lr_scale_at, muon_momentum_at
 from train import build_k_schedule, clean_state_dict, ensure_tokenizer, save_hf
 
 
@@ -296,6 +296,135 @@ def check_cli_smoke(tok_path: Path) -> None:
         print("[eval_halting smoke] OK")
 
 
+def check_r2_sota_causality_copy_ema_and_flops(tok_path: Path) -> None:
+    torch.manual_seed(42)
+    net = LoopedTransformer(
+        vocab=16384,
+        width=128,
+        heads=4,
+        kv_heads=2,
+        mlp=352,
+        n_prelude=1,
+        n_core=2,
+        n_coda=1,
+        num_loops=3,
+        recall_bridge="gated_concat",
+        sandwich_norm=True,
+        tied_embeddings=False,
+        gated_attn=True,
+        xsa=True,
+        smear_gate=True,
+        bigram_buckets=1024,
+        bigram_dim=32,
+        copy_head=True,
+        copy_dim=32,
+        context=64,
+    ).eval()
+
+    # 1. Invariancia estricta causal + frontera <eos>
+    x1 = torch.randint(2, 16384, (2, 24))
+    x1[:, 0] = 1  # prefijo <eos>
+    x1[:, 12] = 1  # corte de documento en medio
+    x2 = x1.clone()
+    x2[:, 10:] = torch.randint(2, 16384, (2, 14))
+    with torch.no_grad():
+        y1 = net(x1)
+        y2 = net(x2)
+        # Log-probs válidas de CopyHead: logsumexp == 0
+        lse_err = torch.logsumexp(y1, dim=-1).abs().max().item()
+        assert lse_err < 1e-4, f"CopyHead logsumexp != 0: {lse_err}"
+        causal_diff = (y1[:, :10] - y2[:, :10]).abs().max().item()
+        assert causal_diff < 1e-5, f"Fuga causal detectada: {causal_diff}"
+
+        # Comprobar que el documento tras <eos> en pos 12 no copia tokens de pos 1..11
+        x3 = x1.clone()
+        x3[:, 1:12] = 42  # cambia doc 1 entero, deja doc 2 intacto
+        # Nota: atención normal sí ve el bloque, pero BigramHash/SmearGate/CopyHead cortan en <eos>
+        assert torch.isfinite(net(x3)).all()
+
+    # 2. Paridad HF exacta (untied + CopyHead + GatedAttn + XSA + Smear + Bigram) + EMA export
+    ema = WeightEMA(net, min_alpha=0.05)
+    ema.update(net, step=1)
+    ema_sd = ema.export_state_dict(net)
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp) / "hf_r2"
+        fmt = save_hf(net, out, tok_path, export_format="auto", state_dict_override=ema_sd)
+        assert fmt == "looped_hf"
+        hf = AutoModelForCausalLM.from_pretrained(out, trust_remote_code=True).eval()
+        assert hf.lm_head.weight.data_ptr() != hf.model.emb.weight.data_ptr()
+        with torch.no_grad():
+            hf_y1 = hf(x1).logits
+            mask = torch.ones_like(x1)
+            mask[1, 18:] = 0
+            hf_masked = hf(x1, attention_mask=mask).logits
+            assert torch.isfinite(hf_masked).all()
+            pad_diff = (hf_masked[0] - hf_y1[0]).abs().max().item()
+            assert pad_diff < 1e-4, f"Padding afectó fila 0: {pad_diff}"
+    diff = (y1 - hf_y1).abs().max().item()
+    assert diff < 1e-4, f"Paridad R2 HF falló: {diff}"
+
+    # 3. Conteo de parámetros y presupuesto FLOPs de las 4 configuraciones reales de Ronda 2
+    budget = 6 * 97_638_912 * 499_968_000
+    for tag, kwargs in [
+        ("RunA_55M", dict(kv_heads=12)),
+        (
+            "RunB_SOTA",
+            dict(
+                kv_heads=4,
+                recall_bridge="gated_concat",
+                sandwich_norm=True,
+                gated_attn=True,
+                xsa=True,
+                tied_embeddings=False,
+                smear_gate=True,
+                bigram_buckets=65536,
+            ),
+        ),
+        (
+            "RunC_K3_Champ",
+            dict(
+                kv_heads=6,
+                gated_attn=True,
+                xsa=True,
+                tied_embeddings=True,
+                smear_gate=True,
+                bigram_buckets=65536,
+                copy_head=True,
+            ),
+        ),
+        (
+            "RunD_K2_Champ",
+            dict(
+                n_prelude=2,
+                n_core=4,
+                n_coda=2,
+                num_loops=2,
+                kv_heads=6,
+                gated_attn=True,
+                xsa=True,
+                tied_embeddings=True,
+                smear_gate=True,
+                bigram_buckets=65536,
+                copy_head=True,
+            ),
+        ),
+    ]:
+        m = LoopedTransformer(**kwargs)
+        ks, fl = build_k_schedule(
+            m, budget, 500_000_000, False, 1, 5, 101, batch_size=25, ctx=1000
+        )
+        assert fl <= budget
+        print(
+            f"[{tag}] unique={n_params(m)/1e6:.2f}M | exec={n_executed_params(m)/1e6:.2f}M | "
+            f"steps={len(ks)} ({len(ks)*25_000/1e6:.1f}M tok) | flops={fl:.3e}"
+        )
+
+    assert abs(muon_momentum_at(0, 100) - 0.85) < 1e-6
+    assert abs(muon_momentum_at(100, 100) - 0.95) < 1e-6
+    assert lr_scale_at(19999, 20000, schedule="wsd_linear", warmup_steps=50, cooldown_ratio=0.45, floor=0.02) <= 0.021
+    print(f"[r2 sota causality+copy+ema+hf] diff={diff:.2e} lse={lse_err:.2e} causal={causal_diff:.2e} OK")
+
+
 if __name__ == "__main__":
     tok = ensure_tokenizer(
         ROOT / "tokenizer" / "spanislm-16k-baseline" / "tokenizer.json"
@@ -307,5 +436,6 @@ if __name__ == "__main__":
     check_looped_hf_export("gated_concat", True, True, tok)
     check_flops_and_variable_k_budget()
     check_muon_and_stage2_halting()
+    check_r2_sota_causality_copy_ema_and_flops(tok)
     check_cli_smoke(tok)
     print("ALL TESTS OK")

@@ -69,6 +69,14 @@ def load_looped_from_checkpoint(
             recall_bridge=cfg.get("recall_bridge", "none"),
             sandwich_norm=cfg.get("sandwich_norm", False),
             zero_centered_norm=cfg.get("zero_centered_norm", False),
+            tied_embeddings=cfg.get("tie_word_embeddings", True),
+            gated_attn=cfg.get("gated_attn", False),
+            xsa=cfg.get("xsa", False),
+            smear_gate=cfg.get("smear_gate", False),
+            bigram_buckets=cfg.get("bigram_buckets", 0),
+            bigram_dim=cfg.get("bigram_dim", 64),
+            copy_head=cfg.get("copy_head", False),
+            copy_dim=cfg.get("copy_dim", 128),
             context=cfg.get("max_position_embeddings", CTX),
         )
         sf_path = ckpt_path / "model.safetensors"
@@ -78,11 +86,15 @@ def load_looped_from_checkpoint(
             if sf_path.exists()
             else torch.load(pt_path, map_location="cpu", weights_only=True)
         )
-        sd = {
-            k.removeprefix("model."): v
-            for k, v in raw_sd.items()
-            if k != "lm_head.weight"
-        }
+        sd = {}
+        for k, v in raw_sd.items():
+            if k == "lm_head.weight":
+                if not cfg.get("tie_word_embeddings", True):
+                    sd[k] = v
+            elif k.startswith("copy_head."):
+                sd[k] = v
+            else:
+                sd[k.removeprefix("model.")] = v
         missing, unexpected = model.load_state_dict(sd, strict=True)
         assert not missing and not unexpected, (missing, unexpected)
         return model.to(device).eval()
