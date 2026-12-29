@@ -1,0 +1,738 @@
+{
+  "checkpoint": "/home/ubuntu/loop/resultados/nebius_h200/minigolfo_loop_recall_sandwich/ck_100",
+  "max_loops": 8,
+  "ref_k": 3,
+  "stage2_history": {},
+  "policies": {
+    "fixed_k": [
+      {
+        "bpb_ponderado": 2.13437,
+        "bpb_por_lengua": {
+          "es": 1.83027,
+          "ca": 2.346175,
+          "gl": 2.279188,
+          "eu": 2.385945
+        },
+        "k_medio": 1.0,
+        "k_medio_por_lengua": {
+          "es": 1.0,
+          "ca": 1.0,
+          "gl": 1.0,
+          "eu": 1.0
+        },
+        "params_ejecutados_medios": 55065600,
+        "ratio_flops_vs_ref": 0.5511,
+        "overthinking_rate": 0.0,
+        "threshold": 1
+      },
+      {
+        "bpb_ponderado": 1.556807,
+        "bpb_por_lengua": {
+          "es": 1.370729,
+          "ca": 1.648188,
+          "gl": 1.650812,
+          "eu": 1.743576
+        },
+        "k_medio": 2.0,
+        "k_medio_por_lengua": {
+          "es": 2.0,
+          "ca": 2.0,
+          "gl": 2.0,
+          "eu": 2.0
+        },
+        "params_ejecutados_medios": 77490816,
+        "ratio_flops_vs_ref": 0.7756,
+        "overthinking_rate": 0.1767,
+        "threshold": 2
+      },
+      {
+        "bpb_ponderado": 1.18338,
+        "bpb_por_lengua": {
+          "es": 1.062219,
+          "ca": 1.185848,
+          "gl": 1.241253,
+          "eu": 1.36536
+        },
+        "k_medio": 3.0,
+        "k_medio_por_lengua": {
+          "es": 3.0,
+          "ca": 3.0,
+          "gl": 3.0,
+          "eu": 3.0
+        },
+        "params_ejecutados_medios": 99916032,
+        "ratio_flops_vs_ref": 1.0,
+        "overthinking_rate": 0.2399,
+        "threshold": 3
+      },
+      {
+        "bpb_ponderado": 1.288727,
+        "bpb_por_lengua": {
+          "es": 1.103354,
+          "ca": 1.516523,
+          "gl": 1.312492,
+          "eu": 1.407911
+        },
+        "k_medio": 4.0,
+        "k_medio_por_lengua": {
+          "es": 4.0,
+          "ca": 4.0,
+          "gl": 4.0,
+          "eu": 4.0
+        },
+        "params_ejecutados_medios": 122341248,
+        "ratio_flops_vs_ref": 1.2244,
+        "overthinking_rate": 0.5976,
+        "threshold": 4
+      },
+      {
+        "bpb_ponderado": 1.262557,
+        "bpb_por_lengua": {
+          "es": 1.132975,
+          "ca": 1.27035,
+          "gl": 1.326964,
+          "eu": 1.449523
+        },
+        "k_medio": 5.0,
+        "k_medio_por_lengua": {
+          "es": 5.0,
+          "ca": 5.0,
+          "gl": 5.0,
+          "eu": 5.0
+        },
+        "params_ejecutados_medios": 144766464,
+        "ratio_flops_vs_ref": 1.4489,
+        "overthinking_rate": 0.6981,
+        "threshold": 5
+      },
+      {
+        "bpb_ponderado": 1.293127,
+        "bpb_por_lengua": {
+          "es": 1.142418,
+          "ca": 1.355482,
+          "gl": 1.35722,
+          "eu": 1.468098
+        },
+        "k_medio": 6.0,
+        "k_medio_por_lengua": {
+          "es": 6.0,
+          "ca": 6.0,
+          "gl": 6.0,
+          "eu": 6.0
+        },
+        "params_ejecutados_medios": 167191680,
+        "ratio_flops_vs_ref": 1.6733,
+        "overthinking_rate": 0.7402,
+        "threshold": 6
+      },
+      {
+        "bpb_ponderado": 1.287799,
+        "bpb_por_lengua": {
+          "es": 1.152938,
+          "ca": 1.289578,
+          "gl": 1.363001,
+          "eu": 1.48054
+        },
+        "k_medio": 7.0,
+        "k_medio_por_lengua": {
+          "es": 7.0,
+          "ca": 7.0,
+          "gl": 7.0,
+          "eu": 7.0
+        },
+        "params_ejecutados_medios": 189616896,
+        "ratio_flops_vs_ref": 1.8978,
+        "overthinking_rate": 0.755,
+        "threshold": 7
+      },
+      {
+        "bpb_ponderado": 1.321906,
+        "bpb_por_lengua": {
+          "es": 1.157282,
+          "ca": 1.430472,
+          "gl": 1.376753,
+          "eu": 1.487743
+        },
+        "k_medio": 8.0,
+        "k_medio_por_lengua": {
+          "es": 8.0,
+          "ca": 8.0,
+          "gl": 8.0,
+          "eu": 8.0
+        },
+        "params_ejecutados_medios": 212042112,
+        "ratio_flops_vs_ref": 2.1222,
+        "overthinking_rate": 0.7747,
+        "threshold": 8
+      }
+    ],
+    "oracle_bpb": [
+      {
+        "bpb_ponderado": 1.055894,
+        "bpb_por_lengua": {
+          "es": 0.95203,
+          "ca": 1.046788,
+          "gl": 1.107955,
+          "eu": 1.220665
+        },
+        "k_medio": 3.7654,
+        "k_medio_por_lengua": {
+          "es": 3.6722,
+          "ca": 3.9518,
+          "gl": 3.7292,
+          "eu": 3.6834
+        },
+        "params_ejecutados_medios": 117079412,
+        "ratio_flops_vs_ref": 1.1718,
+        "overthinking_rate": 0.0,
+        "threshold": 0.0
+      },
+      {
+        "bpb_ponderado": 1.056309,
+        "bpb_por_lengua": {
+          "es": 0.952453,
+          "ca": 1.047188,
+          "gl": 1.108354,
+          "eu": 1.221098
+        },
+        "k_medio": 3.5492,
+        "k_medio_por_lengua": {
+          "es": 3.4405,
+          "ca": 3.6962,
+          "gl": 3.5273,
+          "eu": 3.5078
+        },
+        "params_ejecutados_medios": 112231609,
+        "ratio_flops_vs_ref": 1.1233,
+        "overthinking_rate": 0.0,
+        "threshold": 0.02
+      },
+      {
+        "bpb_ponderado": 1.057722,
+        "bpb_por_lengua": {
+          "es": 0.953891,
+          "ca": 1.048394,
+          "gl": 1.109698,
+          "eu": 1.222735
+        },
+        "k_medio": 3.3825,
+        "k_medio_por_lengua": {
+          "es": 3.2587,
+          "ca": 3.5377,
+          "gl": 3.3712,
+          "eu": 3.3362
+        },
+        "params_ejecutados_medios": 108494276,
+        "ratio_flops_vs_ref": 1.0859,
+        "overthinking_rate": 0.0,
+        "threshold": 0.05
+      },
+      {
+        "bpb_ponderado": 1.061109,
+        "bpb_por_lengua": {
+          "es": 0.957202,
+          "ca": 1.051475,
+          "gl": 1.113015,
+          "eu": 1.226649
+        },
+        "k_medio": 3.1902,
+        "k_medio_por_lengua": {
+          "es": 3.0589,
+          "ca": 3.35,
+          "gl": 3.1876,
+          "eu": 3.1376
+        },
+        "params_ejecutados_medios": 104180395,
+        "ratio_flops_vs_ref": 1.0427,
+        "overthinking_rate": 0.0,
+        "threshold": 0.1
+      }
+    ],
+    "kl_huginn": [
+      {
+        "bpb_ponderado": 1.319746,
+        "bpb_por_lengua": {
+          "es": 1.154966,
+          "ca": 1.428844,
+          "gl": 1.374463,
+          "eu": 1.485491
+        },
+        "k_medio": 7.0286,
+        "k_medio_por_lengua": {
+          "es": 6.5934,
+          "ca": 7.5538,
+          "gl": 7.1126,
+          "eu": 6.7786
+        },
+        "params_ejecutados_medios": 190257582,
+        "ratio_flops_vs_ref": 1.9042,
+        "overthinking_rate": 0.7553,
+        "threshold": 0.005
+      },
+      {
+        "bpb_ponderado": 1.316799,
+        "bpb_por_lengua": {
+          "es": 1.152115,
+          "ca": 1.426376,
+          "gl": 1.371114,
+          "eu": 1.482274
+        },
+        "k_medio": 6.5929,
+        "k_medio_por_lengua": {
+          "es": 6.0586,
+          "ca": 7.3353,
+          "gl": 6.6364,
+          "eu": 6.2383
+        },
+        "params_ejecutados_medios": 180487697,
+        "ratio_flops_vs_ref": 1.8064,
+        "overthinking_rate": 0.7398,
+        "threshold": 0.01
+      },
+      {
+        "bpb_ponderado": 1.311796,
+        "bpb_por_lengua": {
+          "es": 1.147803,
+          "ca": 1.420947,
+          "gl": 1.36551,
+          "eu": 1.476919
+        },
+        "k_medio": 6.11,
+        "k_medio_por_lengua": {
+          "es": 5.5156,
+          "ca": 7.0329,
+          "gl": 6.0918,
+          "eu": 5.6742
+        },
+        "params_ejecutados_medios": 169657990,
+        "ratio_flops_vs_ref": 1.698,
+        "overthinking_rate": 0.7178,
+        "threshold": 0.02
+      },
+      {
+        "bpb_ponderado": 1.300807,
+        "bpb_por_lengua": {
+          "es": 1.139928,
+          "ca": 1.407077,
+          "gl": 1.353427,
+          "eu": 1.463677
+        },
+        "k_medio": 5.4214,
+        "k_medio_por_lengua": {
+          "es": 4.8148,
+          "ca": 6.4897,
+          "gl": 5.3358,
+          "eu": 4.9057
+        },
+        "params_ejecutados_medios": 154216179,
+        "ratio_flops_vs_ref": 1.5435,
+        "overthinking_rate": 0.6773,
+        "threshold": 0.05
+      },
+      {
+        "bpb_ponderado": 1.288169,
+        "bpb_por_lengua": {
+          "es": 1.131327,
+          "ca": 1.391395,
+          "gl": 1.339876,
+          "eu": 1.44692
+        },
+        "k_medio": 4.8827,
+        "k_medio_por_lengua": {
+          "es": 4.3095,
+          "ca": 5.9903,
+          "gl": 4.7515,
+          "eu": 4.3389
+        },
+        "params_ejecutados_medios": 142136996,
+        "ratio_flops_vs_ref": 1.4226,
+        "overthinking_rate": 0.6375,
+        "threshold": 0.1
+      },
+      {
+        "bpb_ponderado": 1.275192,
+        "bpb_por_lengua": {
+          "es": 1.123071,
+          "ca": 1.372637,
+          "gl": 1.326849,
+          "eu": 1.430331
+        },
+        "k_medio": 4.3674,
+        "k_medio_por_lengua": {
+          "es": 3.8727,
+          "ca": 5.3868,
+          "gl": 4.1878,
+          "eu": 3.891
+        },
+        "params_ejecutados_medios": 130581092,
+        "ratio_flops_vs_ref": 1.3069,
+        "overthinking_rate": 0.5877,
+        "threshold": 0.2
+      },
+      {
+        "bpb_ponderado": 1.273278,
+        "bpb_por_lengua": {
+          "es": 1.127398,
+          "ca": 1.356061,
+          "gl": 1.326426,
+          "eu": 1.429105
+        },
+        "k_medio": 3.7549,
+        "k_medio_por_lengua": {
+          "es": 3.3686,
+          "ca": 4.5057,
+          "gl": 3.6282,
+          "eu": 3.4172
+        },
+        "params_ejecutados_medios": 116844720,
+        "ratio_flops_vs_ref": 1.1694,
+        "overthinking_rate": 0.4967,
+        "threshold": 0.4
+      },
+      {
+        "bpb_ponderado": 1.31625,
+        "bpb_por_lengua": {
+          "es": 1.178685,
+          "ca": 1.367591,
+          "gl": 1.37918,
+          "eu": 1.47711
+        },
+        "k_medio": 2.8921,
+        "k_medio_por_lengua": {
+          "es": 2.696,
+          "ca": 3.162,
+          "gl": 2.8595,
+          "eu": 2.8067
+        },
+        "params_ejecutados_medios": 97496098,
+        "ratio_flops_vs_ref": 0.9758,
+        "overthinking_rate": 0.3353,
+        "threshold": 0.8
+      }
+    ],
+    "latent_delta": [
+      {
+        "bpb_ponderado": 1.321902,
+        "bpb_por_lengua": {
+          "es": 1.157277,
+          "ca": 1.430472,
+          "gl": 1.376749,
+          "eu": 1.487737
+        },
+        "k_medio": 7.991,
+        "k_medio_por_lengua": {
+          "es": 7.9844,
+          "ca": 7.9983,
+          "gl": 7.9952,
+          "eu": 7.9854
+        },
+        "params_ejecutados_medios": 211840010,
+        "ratio_flops_vs_ref": 2.1202,
+        "overthinking_rate": 0.7746,
+        "threshold": 0.02
+      },
+      {
+        "bpb_ponderado": 1.32106,
+        "bpb_por_lengua": {
+          "es": 1.156384,
+          "ca": 1.43038,
+          "gl": 1.375909,
+          "eu": 1.486243
+        },
+        "k_medio": 7.5788,
+        "k_medio_por_lengua": {
+          "es": 7.3472,
+          "ca": 7.9612,
+          "gl": 7.672,
+          "eu": 7.2985
+        },
+        "params_ejecutados_medios": 202597015,
+        "ratio_flops_vs_ref": 2.0277,
+        "overthinking_rate": 0.7705,
+        "threshold": 0.05
+      },
+      {
+        "bpb_ponderado": 1.314792,
+        "bpb_por_lengua": {
+          "es": 1.150434,
+          "ca": 1.426028,
+          "gl": 1.368741,
+          "eu": 1.478324
+        },
+        "k_medio": 6.7376,
+        "k_medio_por_lengua": {
+          "es": 6.2756,
+          "ca": 7.6721,
+          "gl": 6.6787,
+          "eu": 6.2156
+        },
+        "params_ejecutados_medios": 183731946,
+        "ratio_flops_vs_ref": 1.8389,
+        "overthinking_rate": 0.7559,
+        "threshold": 0.1
+      },
+      {
+        "bpb_ponderado": 1.30646,
+        "bpb_por_lengua": {
+          "es": 1.144461,
+          "ca": 1.414223,
+          "gl": 1.359904,
+          "eu": 1.469249
+        },
+        "k_medio": 6.1141,
+        "k_medio_por_lengua": {
+          "es": 5.6254,
+          "ca": 7.1981,
+          "gl": 5.97,
+          "eu": 5.5355
+        },
+        "params_ejecutados_medios": 169749613,
+        "ratio_flops_vs_ref": 1.6989,
+        "overthinking_rate": 0.7402,
+        "threshold": 0.15
+      },
+      {
+        "bpb_ponderado": 1.297904,
+        "bpb_por_lengua": {
+          "es": 1.139573,
+          "ca": 1.399493,
+          "gl": 1.350632,
+          "eu": 1.46025
+        },
+        "k_medio": 5.6603,
+        "k_medio_por_lengua": {
+          "es": 5.2022,
+          "ca": 6.7259,
+          "gl": 5.4674,
+          "eu": 5.1178
+        },
+        "params_ejecutados_medios": 159574378,
+        "ratio_flops_vs_ref": 1.5971,
+        "overthinking_rate": 0.7245,
+        "threshold": 0.2
+      },
+      {
+        "bpb_ponderado": 1.278368,
+        "bpb_por_lengua": {
+          "es": 1.127218,
+          "ca": 1.370588,
+          "gl": 1.330867,
+          "eu": 1.43595
+        },
+        "k_medio": 4.9381,
+        "k_medio_por_lengua": {
+          "es": 4.5757,
+          "ca": 5.9437,
+          "gl": 4.7466,
+          "eu": 4.3766
+        },
+        "params_ejecutados_medios": 143379180,
+        "ratio_flops_vs_ref": 1.435,
+        "overthinking_rate": 0.6718,
+        "threshold": 0.3
+      },
+      {
+        "bpb_ponderado": 1.254723,
+        "bpb_por_lengua": {
+          "es": 1.107631,
+          "ca": 1.341453,
+          "gl": 1.307946,
+          "eu": 1.408952
+        },
+        "k_medio": 4.2851,
+        "k_medio_por_lengua": {
+          "es": 4.017,
+          "ca": 5.022,
+          "gl": 4.0744,
+          "eu": 3.937
+        },
+        "params_ejecutados_medios": 128735674,
+        "ratio_flops_vs_ref": 1.2884,
+        "overthinking_rate": 0.6047,
+        "threshold": 0.45
+      },
+      {
+        "bpb_ponderado": 1.259879,
+        "bpb_por_lengua": {
+          "es": 1.111807,
+          "ca": 1.345388,
+          "gl": 1.314424,
+          "eu": 1.41597
+        },
+        "k_medio": 3.6343,
+        "k_medio_por_lengua": {
+          "es": 3.5129,
+          "ca": 4.0159,
+          "gl": 3.593,
+          "eu": 3.3806
+        },
+        "params_ejecutados_medios": 114139984,
+        "ratio_flops_vs_ref": 1.1424,
+        "overthinking_rate": 0.4874,
+        "threshold": 0.6
+      }
+    ],
+    "entropy_margin": [
+      {
+        "bpb_ponderado": 1.312771,
+        "bpb_por_lengua": {
+          "es": 1.148776,
+          "ca": 1.419139,
+          "gl": 1.365777,
+          "eu": 1.481386
+        },
+        "k_medio": 7.2165,
+        "k_medio_por_lengua": {
+          "es": 7.1903,
+          "ca": 6.9621,
+          "gl": 7.1988,
+          "eu": 7.5137
+        },
+        "params_ejecutados_medios": 194472617,
+        "ratio_flops_vs_ref": 1.9464,
+        "overthinking_rate": 0.7092,
+        "threshold": 0.5
+      },
+      {
+        "bpb_ponderado": 1.308118,
+        "bpb_por_lengua": {
+          "es": 1.144778,
+          "ca": 1.414621,
+          "gl": 1.360438,
+          "eu": 1.475973
+        },
+        "k_medio": 6.8084,
+        "k_medio_por_lengua": {
+          "es": 6.8038,
+          "ca": 6.565,
+          "gl": 6.8162,
+          "eu": 7.0543
+        },
+        "params_ejecutados_medios": 185320760,
+        "ratio_flops_vs_ref": 1.8548,
+        "overthinking_rate": 0.6608,
+        "threshold": 1.0
+      },
+      {
+        "bpb_ponderado": 1.307724,
+        "bpb_por_lengua": {
+          "es": 1.14524,
+          "ca": 1.414438,
+          "gl": 1.359411,
+          "eu": 1.474291
+        },
+        "k_medio": 6.408,
+        "k_medio_por_lengua": {
+          "es": 6.4426,
+          "ca": 6.2129,
+          "gl": 6.4645,
+          "eu": 6.5298
+        },
+        "params_ejecutados_medios": 176342200,
+        "ratio_flops_vs_ref": 1.7649,
+        "overthinking_rate": 0.6149,
+        "threshold": 1.5
+      },
+      {
+        "bpb_ponderado": 1.308527,
+        "bpb_por_lengua": {
+          "es": 1.146003,
+          "ca": 1.415973,
+          "gl": 1.360837,
+          "eu": 1.47382
+        },
+        "k_medio": 5.9987,
+        "k_medio_por_lengua": {
+          "es": 6.0626,
+          "ca": 5.8502,
+          "gl": 6.1008,
+          "eu": 6.009
+        },
+        "params_ejecutados_medios": 167163292,
+        "ratio_flops_vs_ref": 1.673,
+        "overthinking_rate": 0.5686,
+        "threshold": 2.0
+      },
+      {
+        "bpb_ponderado": 1.311396,
+        "bpb_por_lengua": {
+          "es": 1.148657,
+          "ca": 1.41688,
+          "gl": 1.36481,
+          "eu": 1.477977
+        },
+        "k_medio": 5.5629,
+        "k_medio_por_lengua": {
+          "es": 5.6165,
+          "ca": 5.4416,
+          "gl": 5.6943,
+          "eu": 5.5281
+        },
+        "params_ejecutados_medios": 157388876,
+        "ratio_flops_vs_ref": 1.5752,
+        "overthinking_rate": 0.5196,
+        "threshold": 2.5
+      },
+      {
+        "bpb_ponderado": 1.318191,
+        "bpb_por_lengua": {
+          "es": 1.154942,
+          "ca": 1.4195,
+          "gl": 1.373732,
+          "eu": 1.48784
+        },
+        "k_medio": 5.0876,
+        "k_medio_por_lengua": {
+          "es": 5.098,
+          "ca": 4.9781,
+          "gl": 5.2383,
+          "eu": 5.06
+        },
+        "params_ejecutados_medios": 146731442,
+        "ratio_flops_vs_ref": 1.4685,
+        "overthinking_rate": 0.4664,
+        "threshold": 3.0
+      },
+      {
+        "bpb_ponderado": 1.347443,
+        "bpb_por_lengua": {
+          "es": 1.181912,
+          "ca": 1.436987,
+          "gl": 1.410603,
+          "eu": 1.525799
+        },
+        "k_medio": 4.026,
+        "k_medio_por_lengua": {
+          "es": 3.9404,
+          "ca": 3.8866,
+          "gl": 4.1903,
+          "eu": 4.0966
+        },
+        "params_ejecutados_medios": 122924671,
+        "ratio_flops_vs_ref": 1.2303,
+        "overthinking_rate": 0.345,
+        "threshold": 4.0
+      },
+      {
+        "bpb_ponderado": 1.417269,
+        "bpb_por_lengua": {
+          "es": 1.246802,
+          "ca": 1.499282,
+          "gl": 1.491891,
+          "eu": 1.601568
+        },
+        "k_medio": 2.9017,
+        "k_medio_por_lengua": {
+          "es": 2.7396,
+          "ca": 2.7501,
+          "gl": 3.041,
+          "eu": 3.0698
+        },
+        "params_ejecutados_medios": 97712386,
+        "ratio_flops_vs_ref": 0.9779,
+        "overthinking_rate": 0.2149,
+        "threshold": 5.0
+      }
+    ]
+  }
+}

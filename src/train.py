@@ -1,15 +1,25 @@
 #!/usr/bin/env python3
 """Entrenamiento de LoopedTransformer sobre el dataset oficial de Parámetro Golfo.
 
+Soporta:
+  - Loop puro estilo Inkling y RRT LoRA opcional (100 % compatible con la v1)
+  - RecallBridge (input injection: `additive` | `gated_concat`) y Sandwich Core Norm
+  - K variable por paso con coste exacto en FLOPs (`--variable-k`)
+  - Optimizadores `adamw` y `muon` + calendarios `cosine` y `wsd` (1-sqrt)
+  - Exportación automática a `Qwen3ForCausalLM` (desenrollado) o `LoopedGPTForCausalLM`
+    autocontenido (`trust_remote_code=True`) para `lm-eval`
+
 Ejemplos desde la raíz del repo:
-  # Loop puro estilo Inkling (2 prelude + 3 core x K=3 + 1 coda = 12L efectivas, sin gating):
-  python src/train.py --etapa minigolfo --salida resultados/minigolfo_loop_puro
+  # Control Loop puro moderno (exporta a Qwen3ForCausalLM):
+  python src/train.py --etapa minigolfo --salida resultados/minigolfo_loop_modern_puro
 
-  # Con RRT (LoRA por iteración k, opcional):
-  python src/train.py --etapa minigolfo --lora-rank 16 --salida resultados/minigolfo_loop_rrt16
+  # Ablación A: RecallBridge + Sandwich Norm:
+  python src/train.py --etapa minigolfo --recall-bridge gated_concat --sandwich-norm \
+    --salida resultados/minigolfo_loop_recall_sandwich
 
-  # Prueba corta de 40 pasos:
-  python src/train.py --pasos 40 --lora-rank 16 --salida resultados/prueba40
+  # Ablación A+B: + K variable (k en 1..5, media 3, mismos FLOPs):
+  python src/train.py --etapa minigolfo --recall-bridge gated_concat --sandwich-norm \
+    --variable-k --salida resultados/minigolfo_loop_recall_sandwich_vark
 """
 
 from __future__ import annotations
@@ -20,6 +30,7 @@ import hashlib
 import json
 import math
 import os
+import shutil
 import time
 import urllib.request
 from pathlib import Path
@@ -32,13 +43,16 @@ import torch.nn.functional as F
 from huggingface_hub import hf_hub_download
 from transformers import PreTrainedTokenizerFast, Qwen3Config, Qwen3ForCausalLM
 
+from hf_export.configuration_looped import LoopedGPTConfig
+from hf_export.modeling_looped import LoopedGPTForCausalLM
 from model import LoopedTransformer, n_executed_params, n_params
+from optim import build_optimizer, lr_scale_at
 
 ROOT = Path(__file__).resolve().parent.parent
 DATASET = "rubenfb23/parametro-golfo-train"
 REVISION = "afaac338583a34e7437504a26f2bfb12f7424285"
 TOKENIZER_URL = (
-    "https://raw.githubusercontent.com/SpaniSLM/parametro-golfo/main/"
+    "https://raw.githubusercontent.com/cervanteslabs/parametro-golfo/main/"
     "tokenizer/spanislm-16k-baseline/tokenizer.json"
 )
 TOKENIZER_SHA256 = "05427ec66211f24c48911cfc0737fce4d4aca58e418d362741202d9639adbb55"
@@ -56,7 +70,15 @@ STAGES = {
     },
 }
 VOCAB, CTX, BATCH, SEED = 16384, 1000, 128, 101
-LR, BETAS, WEIGHT_DECAY, CLIP, WARMUP, FLOOR = 6e-4, (0.9, 0.95), 0.1, 1.0, 0.02, 0.1
+LR, MUON_LR, BETAS, WEIGHT_DECAY, CLIP, WARMUP, FLOOR = (
+    6e-4,
+    4e-3,
+    (0.9, 0.95),
+    0.1,
+    1.0,
+    0.02,
+    0.1,
+)
 CHECKPOINTS = (0.10, 0.25, 0.50, 0.75, 1.00)
 
 
@@ -84,18 +106,111 @@ def load_rows(stage: str) -> np.ndarray:
     return np.concatenate(parts) if len(parts) > 1 else parts[0]
 
 
-def lr_at(step: int, total: int) -> float:
-    warm = max(int(total * WARMUP), 1)
-    if step < warm:
-        return LR * (step + 1) / warm
-    t = (step - warm) / max(total - warm - 1, 1)
-    return LR * (FLOOR + (1 - FLOOR) * 0.5 * (1 + math.cos(math.pi * min(t, 1))))
+def lr_at(
+    step: int,
+    total: int,
+    lr: float = LR,
+    schedule: str = "cosine",
+) -> float:
+    return lr * lr_scale_at(step, total, schedule=schedule, warmup_ratio=WARMUP, floor=FLOOR)
 
 
-def save_hf(net: LoopedTransformer, out: Path, tok_path: Path) -> None:
-    """Desenrolla LoopedTransformer (fusionando LoRAs si aplica) a Qwen3ForCausalLM para lm-eval."""
+def build_k_schedule(
+    net: LoopedTransformer,
+    stage_flops_budget: int,
+    stage_max_tokens: int,
+    variable_k: bool,
+    k_min: int,
+    k_max: int,
+    seed: int,
+    fixed_steps: int | None = None,
+    batch_size: int = BATCH,
+    ctx: int = CTX,
+) -> tuple[list[int], int]:
+    """Construye la secuencia determinista de profundidades `k` respetando FLOPs y datos.
+
+    Si `variable_k=True`, muestrea con distribución simétrica centrada en `net.num_loops`
+    dentro de `[k_min, k_max]` y corta exactamente en el último paso cuya suma acumulada
+    de FLOPs (`6 * n_executed_params(net, k) * batch_size * ctx`) y tokens no supere el límite.
+    """
+    tokens_per_step = batch_size * ctx
+
+    if not variable_k:
+        exec_p = n_executed_params(net)
+        if fixed_steps is not None:
+            steps = fixed_steps
+        else:
+            max_tokens_by_flops = stage_flops_budget // (6 * exec_p)
+            tokens_target = min(max_tokens_by_flops, stage_max_tokens)
+            steps = tokens_target // tokens_per_step
+        ks = [net.num_loops] * steps
+        total_flops = steps * 6 * exec_p * tokens_per_step
+        return ks, total_flops
+
+    if net.lora_rank > 0 or net.per_loop_norm:
+        raise ValueError(
+            "--variable-k requiere núcleo homogéneo en k (--lora-rank 0 y sin per_loop_norm)."
+        )
+
+    assert 1 <= k_min <= net.num_loops <= k_max, (
+        f"Se requiere 1 <= k_min ({k_min}) <= loops ({net.num_loops}) <= k_max ({k_max})"
+    )
+    vals = np.arange(k_min, k_max + 1, dtype=np.int64)
+    # Distribución unimodal centrada en net.num_loops; ajustamos si es asimétrica para E[K]=loops
+    dist_from_center = np.abs(vals - net.num_loops).astype(np.float64)
+    raw_w = np.exp(-0.35 * dist_from_center)
+    probs = raw_w / raw_w.sum()
+
+    # Ajuste exacto de media cuando [k_min, k_max] no es simétrico respecto a num_loops
+    if abs(float(np.dot(vals, probs)) - float(net.num_loops)) > 1e-6 and len(vals) > 1:
+        # Búsqueda de tilting exponencial exp(lam * (k - target)) para E[K] == net.num_loops
+        lo, hi = -10.0, 10.0
+        for _ in range(60):
+            mid = 0.5 * (lo + hi)
+            w = raw_w * np.exp(mid * (vals - net.num_loops))
+            p = w / w.sum()
+            if float(np.dot(vals, p)) < float(net.num_loops):
+                lo = mid
+            else:
+                hi = mid
+        probs = raw_w * np.exp(0.5 * (lo + hi) * (vals - net.num_loops))
+        probs = probs / probs.sum()
+
+    flops_per_k = {
+        int(k): 6 * n_executed_params(net, int(k)) * tokens_per_step for k in vals
+    }
+    rng = np.random.default_rng(seed + 1000)
+
+    if fixed_steps is not None:
+        ks = [int(k) for k in rng.choice(vals, size=fixed_steps, p=probs)]
+        return ks, sum(flops_per_k[k] for k in ks)
+
+    max_data_steps = stage_max_tokens // tokens_per_step
+    ks: list[int] = []
+    cum_flops = 0
+    for _ in range(max_data_steps):
+        k_cand = int(rng.choice(vals, p=probs))
+        f_cand = flops_per_k[k_cand]
+        if cum_flops + f_cand > stage_flops_budget:
+            break
+        ks.append(k_cand)
+        cum_flops += f_cand
+    return ks, cum_flops
+
+
+def _save_tokenizer(tok_path: Path, out: Path) -> None:
+    PreTrainedTokenizerFast(
+        tokenizer_file=str(tok_path),
+        bos_token="<bos>",
+        eos_token="<eos>",
+        clean_up_tokenization_spaces=False,
+    ).save_pretrained(out)
+
+
+def save_qwen3_hf(net: LoopedTransformer, out: Path, tok_path: Path) -> None:
+    """Desenrolla LoopedTransformer (fusionando LoRAs si aplica) a Qwen3ForCausalLM."""
     cfg = Qwen3Config(
-        vocab_size=VOCAB,
+        vocab_size=net.vocab,
         hidden_size=net.width,
         intermediate_size=net.mlp,
         num_hidden_layers=net.effective_layers,
@@ -103,7 +218,7 @@ def save_hf(net: LoopedTransformer, out: Path, tok_path: Path) -> None:
         num_key_value_heads=net.kv_heads,
         head_dim=net.head_dim,
         hidden_act="silu",
-        max_position_embeddings=CTX,
+        max_position_embeddings=net.context,
         rms_norm_eps=1e-6,
         tie_word_embeddings=True,
         rope_theta=10000.0,
@@ -126,12 +241,99 @@ def save_hf(net: LoopedTransformer, out: Path, tok_path: Path) -> None:
     hf.tie_weights()
     assert not unexpected and set(missing) <= {"lm_head.weight"}, (missing, unexpected)
     hf.save_pretrained(out)
-    PreTrainedTokenizerFast(
-        tokenizer_file=str(tok_path),
-        bos_token="<bos>",
-        eos_token="<eos>",
-        clean_up_tokenization_spaces=False,
-    ).save_pretrained(out)
+    _save_tokenizer(tok_path, out)
+
+
+def clean_state_dict(net: torch.nn.Module) -> dict[str, torch.Tensor]:
+    """Devuelve state_dict en CPU eliminando prefijos `._orig_mod.` de torch.compile por bloque."""
+    return {
+        k.replace("._orig_mod.", "."): v.detach().cpu()
+        for k, v in net.state_dict().items()
+    }
+
+
+def save_looped_hf(
+    net: LoopedTransformer,
+    out: Path,
+    tok_path: Path,
+    eval_loops: int | None = None,
+) -> None:
+    """Exporta LoopedTransformer como paquete HF autocontenido (`trust_remote_code=True`)."""
+    cfg = LoopedGPTConfig(
+        vocab_size=net.vocab,
+        hidden_size=net.width,
+        num_attention_heads=net.heads,
+        num_key_value_heads=net.kv_heads,
+        intermediate_size=net.mlp,
+        n_prelude=net.n_prelude,
+        n_core=net.n_core,
+        n_coda=net.n_coda,
+        num_loops=net.num_loops,
+        eval_loops=net.num_loops if eval_loops is None else eval_loops,
+        lora_rank=net.lora_rank,
+        lora_alpha=net.lora_alpha,
+        per_loop_norm=net.per_loop_norm,
+        recall_bridge=net.recall_bridge_mode,
+        sandwich_norm=net.sandwich_norm,
+        zero_centered_norm=net.zero_centered_norm,
+        max_position_embeddings=net.context,
+        rope_theta=10000.0,
+        rms_norm_eps=1e-6,
+        tie_word_embeddings=True,
+        bos_token_id=0,
+        eos_token_id=1,
+    )
+    cfg.auto_map = {
+        "AutoConfig": "configuration_looped.LoopedGPTConfig",
+        "AutoModelForCausalLM": "modeling_looped.LoopedGPTForCausalLM",
+    }
+    cfg.architectures = ["LoopedGPTForCausalLM"]
+
+    hf = LoopedGPTForCausalLM(cfg)
+    hf_sd = {f"model.{k}": v for k, v in clean_state_dict(net).items()}
+    missing, unexpected = hf.load_state_dict(hf_sd, strict=False)
+    hf.tie_weights()
+    assert not unexpected and set(missing) <= {"lm_head.weight"}, (missing, unexpected)
+
+    out.mkdir(parents=True, exist_ok=True)
+    hf.save_pretrained(out)
+    hf_export_dir = Path(__file__).resolve().parent / "hf_export"
+    for fname in ("configuration_looped.py", "modeling_looped.py"):
+        shutil.copy2(hf_export_dir / fname, out / fname)
+    _save_tokenizer(tok_path, out)
+
+
+def save_hf(
+    net: LoopedTransformer,
+    out: Path,
+    tok_path: Path,
+    export_format: str = "auto",
+    prefer_looped: bool = False,
+) -> str:
+    """Exporta a Qwen3ForCausalLM o LoopedGPTForCausalLM según arquitectura y preferencias."""
+    if export_format == "qwen3":
+        save_qwen3_hf(net, out, tok_path)
+        return "qwen3"
+    if export_format == "looped_hf":
+        save_looped_hf(net, out, tok_path)
+        return "looped_hf"
+    if net.can_export_qwen3() and not prefer_looped:
+        save_qwen3_hf(net, out, tok_path)
+        return "qwen3"
+    save_looped_hf(net, out, tok_path)
+    return "looped_hf"
+
+
+def compile_model_blocks(net: LoopedTransformer) -> None:
+    """Compila los bloques internamente para evitar recompilaciones al variar K."""
+    for i in range(len(net.prelude)):
+        net.prelude[i] = torch.compile(net.prelude[i])  # type: ignore[assignment]
+    for i in range(len(net.core)):
+        net.core[i] = torch.compile(net.core[i])  # type: ignore[assignment]
+    for i in range(len(net.coda)):
+        net.coda[i] = torch.compile(net.coda[i])  # type: ignore[assignment]
+    if net.recall_bridge_mode != "none":
+        net.recall_bridge = torch.compile(net.recall_bridge)  # type: ignore[assignment]
 
 
 def main() -> None:
@@ -144,9 +346,17 @@ def main() -> None:
         default=ROOT / "tokenizer" / "spanislm-16k-baseline" / "tokenizer.json",
     )
     ap.add_argument("--microbatch", type=int, default=16)
+    ap.add_argument("--batch", type=int, default=BATCH)
+    ap.add_argument("--ctx", type=int, default=CTX)
     ap.add_argument("--pasos", type=int, help="prueba corta con este número de pasos")
+    ap.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto")
     ap.add_argument("--no-compile", action="store_true")
-    # Arquitectura estilo Inkling (25% prelude / 50% core x K / 25% coda)
+    ap.add_argument(
+        "--synthetic-smoke",
+        action="store_true",
+        help="usa bloques aleatorios en memoria para pruebas locales sin descargar parquets",
+    )
+    # Arquitectura estilo Inkling (prelude -> core x K -> coda)
     ap.add_argument("--width", type=int, default=768)
     ap.add_argument("--heads", type=int, default=12)
     ap.add_argument("--kv-heads", type=int, default=12)
@@ -162,16 +372,54 @@ def main() -> None:
         help="0 = Loop puro, >0 = RRT LoRA por iteración",
     )
     ap.add_argument("--lora-alpha", type=float, default=32.0)
+    # Extensiones Fase A: estabilidad recurrente
+    ap.add_argument(
+        "--recall-bridge",
+        choices=("none", "additive", "gated_concat"),
+        default="none",
+    )
+    ap.add_argument("--sandwich-norm", action="store_true")
+    ap.add_argument("--zero-centered-norm", action="store_true")
+    # Extensiones Fase B: K variable y entrenamiento moderno
+    ap.add_argument(
+        "--variable-k",
+        action="store_true",
+        help="muestrea K por paso centrado en --loops con presupuesto exacto de FLOPs",
+    )
+    ap.add_argument("--k-min", type=int, default=1)
+    ap.add_argument("--k-max", type=int, default=None)
+    ap.add_argument(
+        "--bptt-window",
+        type=int,
+        default=0,
+        help="0 = BPTT completo; >0 = truncar gradientes a las últimas W vueltas",
+    )
+    ap.add_argument("--optimizer", choices=("adamw", "muon"), default="adamw")
+    ap.add_argument("--schedule", choices=("cosine", "wsd"), default="cosine")
+    ap.add_argument("--lr", type=float, default=LR)
+    ap.add_argument("--muon-lr", type=float, default=MUON_LR)
+    ap.add_argument("--weight-decay", type=float, default=WEIGHT_DECAY)
+    ap.add_argument(
+        "--export-format",
+        choices=("auto", "qwen3", "looped_hf"),
+        default="auto",
+    )
     ap.add_argument("--seed", type=int, default=SEED)
     args = ap.parse_args()
+
+    use_cuda = (args.device == "cuda") or (
+        args.device == "auto" and torch.cuda.is_available()
+    )
+    device = torch.device("cuda" if use_cuda else "cpu")
 
     world, local = (
         int(os.environ.get("WORLD_SIZE", "1")),
         int(os.environ.get("LOCAL_RANK", "0")),
     )
-    torch.cuda.set_device(local)
+    if use_cuda:
+        torch.cuda.set_device(local)
     if world > 1:
-        dist.init_process_group("nccl")
+        dist.init_process_group("nccl" if use_cuda else "gloo")
     main_rank = local == 0
 
     tok_path = ensure_tokenizer(args.tokenizer) if main_rank else args.tokenizer
@@ -179,7 +427,9 @@ def main() -> None:
         dist.barrier()
 
     torch.manual_seed(args.seed)
-    torch.set_float32_matmul_precision("high")
+    if use_cuda:
+        torch.set_float32_matmul_precision("high")
+
     net = LoopedTransformer(
         vocab=VOCAB,
         width=args.width,
@@ -192,52 +442,90 @@ def main() -> None:
         num_loops=args.loops,
         lora_rank=args.lora_rank,
         lora_alpha=args.lora_alpha,
-        context=CTX,
-    ).cuda()
+        recall_bridge=args.recall_bridge,
+        sandwich_norm=args.sandwich_norm,
+        zero_centered_norm=args.zero_centered_norm,
+        context=args.ctx,
+    ).to(device)
 
-    unique_p = n_params(net)
-    exec_p = n_executed_params(net)
-
+    k_max = args.k_max if args.k_max is not None else max(2 * args.loops - 1, args.loops)
     stage_cfg = STAGES[args.etapa]
-    if args.pasos is not None:
-        total = args.pasos
-    else:
-        max_tokens_by_flops = stage_cfg["flops_budget"] // (6 * exec_p)
-        tokens_target = min(max_tokens_by_flops, stage_cfg["max_tokens"])
-        total = tokens_target // (BATCH * CTX)
-
-    rows = load_rows(args.etapa)
-    assert len(rows) >= total * BATCH, (
-        f"Dataset tiene {len(rows)} filas, hacen falta {total * BATCH}"
+    k_schedule, total_flops = build_k_schedule(
+        net=net,
+        stage_flops_budget=stage_cfg["flops_budget"],
+        stage_max_tokens=stage_cfg["max_tokens"],
+        variable_k=args.variable_k,
+        k_min=args.k_min,
+        k_max=k_max,
+        seed=args.seed,
+        fixed_steps=args.pasos,
+        batch_size=args.batch,
+        ctx=args.ctx,
     )
+    total = len(k_schedule)
+    unique_p = n_params(net)
+    exec_p_nom = n_executed_params(net)
+    mean_k = float(np.mean(k_schedule))
+    mean_exec_p = round(
+        float(np.mean([n_executed_params(net, k) for k in k_schedule]))
+    )
+
+    if args.synthetic_smoke:
+        rng_data = np.random.default_rng(args.seed)
+        rows = rng_data.integers(
+            0, VOCAB, size=(total * args.batch, args.ctx + 1), dtype=np.int32
+        )
+    else:
+        rows = load_rows(args.etapa)
+        assert len(rows) >= total * args.batch, (
+            f"Dataset tiene {len(rows)} filas, hacen falta {total * args.batch}"
+        )
+
+    run_config = {
+        "etapa": args.etapa,
+        "total": total,
+        "seed": args.seed,
+        "width": args.width,
+        "heads": args.heads,
+        "kv_heads": args.kv_heads,
+        "mlp": args.mlp,
+        "prelude": args.prelude,
+        "core": args.core,
+        "coda": args.coda,
+        "loops": args.loops,
+        "lora_rank": args.lora_rank,
+        "recall_bridge": args.recall_bridge,
+        "sandwich_norm": args.sandwich_norm,
+        "zero_centered_norm": args.zero_centered_norm,
+        "variable_k": args.variable_k,
+        "k_min": args.k_min if args.variable_k else args.loops,
+        "k_max": k_max if args.variable_k else args.loops,
+        "optimizer": args.optimizer,
+        "schedule": args.schedule,
+        "lr": args.lr,
+        "muon_lr": args.muon_lr,
+        "batch": args.batch,
+        "ctx": args.ctx,
+    }
 
     if main_rank:
         print(
             f"[LoopedTransformer] {args.prelude}+{args.core}x{args.loops}+{args.coda}={net.effective_layers}L | "
-            f"SwiGLU({args.mlp})+RMSNorm+QKNorm | lora_rank={args.lora_rank} | "
-            f"unique={unique_p:,} | executed={exec_p:,} | steps={total} ({total * BATCH * CTX:,} tokens)",
+            f"bridge={args.recall_bridge} sandwich={args.sandwich_norm} znorm={args.zero_centered_norm} | "
+            f"varK={args.variable_k} (E[K]={mean_k:.3f}) | opt={args.optimizer}/{args.schedule} | "
+            f"unique={unique_p:,} | exec_mean={mean_exec_p:,} | steps={total} "
+            f"({total * args.batch * args.ctx:,} tok, {total_flops:.3e} FLOPs)",
             flush=True,
         )
 
-    ddp = (
-        torch.nn.parallel.DistributedDataParallel(net, device_ids=[local])
-        if world > 1
-        else None
-    )
-    forward = ddp or net
-    if not args.no_compile:
-        forward = torch.compile(forward)
-
-    decay = [p for p in net.parameters() if p.dim() >= 2]
-    rest = [p for p in net.parameters() if p.dim() < 2]
-    opt = torch.optim.AdamW(
-        [
-            {"params": decay, "weight_decay": WEIGHT_DECAY},
-            {"params": rest, "weight_decay": 0.0},
-        ],
-        lr=LR,
+    opt = build_optimizer(
+        net,
+        optimizer_name=args.optimizer,
+        lr=args.lr,
+        muon_lr=args.muon_lr,
+        weight_decay=args.weight_decay,
         betas=BETAS,
-        fused=True,
+        fused=use_cuda,
     )
 
     out = args.salida
@@ -246,38 +534,78 @@ def main() -> None:
     start, elapsed, resume = 0, 0.0, out / "resume.pt"
     if resume.exists():
         state = torch.load(resume, map_location="cpu", weights_only=True)
+        saved_cfg = state.get("config")
+        if saved_cfg is not None and saved_cfg != run_config:
+            raise ValueError(
+                f"resume.pt incompatible con la configuración actual: {saved_cfg} != {run_config}"
+            )
         assert state["total"] == total, (
             "el resume.pt es de otra ejecución; usa otra carpeta"
         )
-        net.load_state_dict(state["model"])
+        clean_sd = {k.replace("._orig_mod.", "."): v for k, v in state["model"].items()}
+        net.load_state_dict(clean_sd)
         opt.load_state_dict(state["opt"])
         start, elapsed = state["step"], state["elapsed"]
 
-    cuts = {round(total * f): round(f * 100) for f in CHECKPOINTS}
+    if use_cuda and not args.no_compile:
+        if args.variable_k:
+            compile_model_blocks(net)
+        else:
+            net_compiled = torch.compile(net)
+    else:
+        net_compiled = net
+
+    ddp = (
+        torch.nn.parallel.DistributedDataParallel(
+            net, device_ids=[local] if use_cuda else None
+        )
+        if world > 1
+        else None
+    )
+    forward = ddp or (net if args.variable_k or args.no_compile or not use_cuda else net_compiled)
+
+    cuts = {max(1, round(total * f)): round(f * 100) for f in CHECKPOINTS}
     t0 = mark = time.time()
-    window, steps_in_window = torch.zeros((), device="cuda"), 0
+    window, steps_in_window = torch.zeros((), device=device), 0
+    export_used = args.export_format
+    bptt_win = args.bptt_window if args.bptt_window > 0 else None
 
     with open(
         out / "log.jsonl" if main_rank else os.devnull, "a", encoding="utf-8"
     ) as log:
         for step in range(start, total):
+            k_step = k_schedule[step]
             batch = torch.from_numpy(
-                rows[step * BATCH : (step + 1) * BATCH].astype(np.int64)
+                rows[step * args.batch : (step + 1) * args.batch].astype(np.int64)
             )
-            for g in opt.param_groups:
-                g["lr"] = lr_at(step, total)
+            scale = lr_scale_at(
+                step, total, schedule=args.schedule, warmup_ratio=WARMUP, floor=FLOOR
+            )
+            opt.set_lr_scale(scale)
             opt.zero_grad(set_to_none=True)
             chunks = batch[local::world].split(args.microbatch)
             for i, chunk in enumerate(chunks):
-                chunk = chunk.cuda(non_blocking=True)
+                chunk = chunk.to(device, non_blocking=use_cuda)
                 sync = (
                     ddp.no_sync()
                     if ddp is not None and i < len(chunks) - 1
                     else contextlib.nullcontext()
                 )
                 with sync:
-                    with torch.autocast("cuda", dtype=torch.bfloat16):
-                        logits = forward(chunk[:, :-1])
+                    amp_ctx = (
+                        torch.autocast("cuda", dtype=torch.bfloat16)
+                        if use_cuda
+                        else contextlib.nullcontext()
+                    )
+                    with amp_ctx:
+                        if args.variable_k or bptt_win is not None:
+                            logits = forward(
+                                chunk[:, :-1],
+                                num_loops=k_step,
+                                bptt_window=bptt_win,
+                            )
+                        else:
+                            logits = forward(chunk[:, :-1])
                         loss = F.cross_entropy(
                             logits.float().flatten(0, 1), chunk[:, 1:].flatten()
                         )
@@ -294,60 +622,97 @@ def main() -> None:
                 mean = mean.item() / steps_in_window
                 if not math.isfinite(mean):
                     raise RuntimeError(f"pérdida no finita en el paso {done}")
-                tps = steps_in_window * BATCH * CTX / (time.time() - mark)
+                tps = (
+                    steps_in_window
+                    * args.batch
+                    * args.ctx
+                    / max(time.time() - mark, 1e-6)
+                )
                 line = {
                     "paso": done,
-                    "tokens": done * BATCH * CTX,
+                    "tokens": done * args.batch * args.ctx,
+                    "k": k_step,
                     "perdida": round(mean, 4),
-                    "lr": lr_at(step, total),
+                    "lr": round(opt.primary_lr(), 7),
                     "tokens_por_s": round(tps),
                 }
                 if main_rank:
                     print(json.dumps(line), file=log, flush=True)
                     print(line, flush=True)
                 window, steps_in_window, mark = (
-                    torch.zeros((), device="cuda"),
+                    torch.zeros((), device=device),
                     0,
                     time.time(),
                 )
             if done in cuts and main_rank:
-                save_hf(net, out / f"ck_{cuts[done]:03d}", tok_path)
+                export_used = save_hf(
+                    net,
+                    out / f"ck_{cuts[done]:03d}",
+                    tok_path,
+                    export_format=args.export_format,
+                    prefer_looped=args.variable_k,
+                )
                 torch.save(
                     {
-                        "model": net.state_dict(),
+                        "model": clean_state_dict(net),
                         "opt": opt.state_dict(),
                         "step": done,
                         "total": total,
                         "elapsed": elapsed + time.time() - t0,
+                        "config": run_config,
                     },
                     resume,
                 )
-                print("checkpoint", done * BATCH * CTX, flush=True)
+                print("checkpoint", done * args.batch * args.ctx, flush=True)
 
     if main_rank:
         seconds = elapsed + time.time() - t0
-        tokens = total * BATCH * CTX
+        tokens = total * args.batch * args.ctx
+        arch_tag = (
+            f"loop_{args.prelude}+{args.core}x{args.loops}+{args.coda}"
+            f"_r{args.lora_rank}"
+            + (f"_rb-{args.recall_bridge}" if args.recall_bridge != "none" else "")
+            + ("_sw" if args.sandwich_norm else "")
+            + ("_zn" if args.zero_centered_norm else "")
+            + (f"_vark{args.k_min}-{k_max}" if args.variable_k else "")
+            + (f"_{args.optimizer}-{args.schedule}" if args.optimizer != "adamw" or args.schedule != "cosine" else "")
+        )
         summary = {
             "etapa": args.etapa,
             "parcial": args.pasos is not None,
             "semilla": args.seed,
-            "arquitectura": f"loop_{args.prelude}+{args.core}x{args.loops}+{args.coda}_r{args.lora_rank}",
+            "arquitectura": arch_tag,
             "capas_efectivas": net.effective_layers,
+            "recall_bridge": args.recall_bridge,
+            "sandwich_norm": args.sandwich_norm,
+            "zero_centered_norm": args.zero_centered_norm,
+            "variable_k": args.variable_k,
+            "k_min": args.k_min if args.variable_k else args.loops,
+            "k_max": k_max if args.variable_k else args.loops,
+            "k_medio": round(mean_k, 4),
+            "optimizer": args.optimizer,
+            "schedule": args.schedule,
+            "export_format": export_used,
             "parametros_totales": unique_p,
-            "parametros_ejecutados": exec_p,
+            "parametros_ejecutados": exec_p_nom,
+            "parametros_ejecutados_medios": mean_exec_p,
             "tokens": tokens,
-            "flops_6nd_ejecutados": 6 * exec_p * tokens,
+            "flops_6nd_ejecutados": total_flops,
             "gpus": world,
-            "gpu": torch.cuda.get_device_name(),
+            "gpu": torch.cuda.get_device_name() if use_cuda else "cpu",
             "segundos": round(seconds),
             "horas_gpu": round(seconds * world / 3600, 2),
             "tokens_por_s": round(tokens / max(seconds, 1e-6)),
-            "vram_max_gb": round(torch.cuda.max_memory_allocated() / 2**30, 2),
-            "dataset": DATASET,
+            "vram_max_gb": (
+                round(torch.cuda.max_memory_allocated() / 2**30, 2) if use_cuda else 0.0
+            ),
+            "dataset": "synthetic" if args.synthetic_smoke else DATASET,
             "revision": REVISION,
             "torch": torch.__version__,
         }
-        (out / "resumen.json").write_text(json.dumps(summary, indent=1) + "\n")
+        (out / "resumen.json").write_text(
+            json.dumps(summary, indent=1) + "\n", encoding="utf-8"
+        )
         print(summary, flush=True)
     if world > 1:
         dist.destroy_process_group()
